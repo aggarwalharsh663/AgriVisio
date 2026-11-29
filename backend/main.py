@@ -24,8 +24,22 @@ from pydantic import BaseModel, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from backend.calibration import calibrate
-from backend.database import get_batch as read_batch
-from backend.database import list_batch_ids, list_batches, save_batch
+from backend.database import (
+    UserRole,
+    create_user,
+    get_batch as read_batch,
+    get_batch_audio_metadata,
+    get_batch_with_owner,
+    get_user_by_username,
+    hash_password,
+    list_batch_ids,
+    list_batches,
+    record_failed_login,
+    record_successful_login,
+    save_batch,
+    save_batch_audio_metadata,
+    verify_password,
+)
 from backend.fingerprint import compute_batch_fingerprint
 from backend.grain_analysis import (
     _load_model,
@@ -42,12 +56,22 @@ from backend.hardware_scanner import (
     is_hardware_scan_supported,
     resolve_scanner_calibration,
 )
+from backend.privacy_filter import install_privacy_safe_logging
+from backend.audio_security import (
+    CorruptAudioError,
+    OversizedAudioError,
+    UnsupportedAudioFormatError,
+    UPLOAD_MAX_AUDIO_BYTES,
+    validate_audio_header,
+)
 from backend.simulator import make_scene
 from validation.validate import compare
 
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 LOGGER = logging.getLogger("agrivisio")
+install_privacy_safe_logging(LOGGER)
+install_privacy_safe_logging(logging.getLogger())
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 FRONTEND_DIR = PROJECT_ROOT / "frontend"
@@ -252,6 +276,68 @@ def get_or_create_api_token() -> str:
     return token
 
 
+# In-memory store for active authenticated user sessions (Token -> Session Info)
+_user_sessions: dict[str, dict[str, Any]] = {}
+
+
+def get_current_user_context(
+    request: Request,
+    x_agrivisio_token: str | None = None,
+    authorization: str | None = None,
+) -> dict:
+    """Retrieve full authenticated user context (user_id, username, role)."""
+    expected = get_or_create_api_token()
+    token_hdr = x_agrivisio_token if isinstance(x_agrivisio_token, str) else request.headers.get("x-agrivisio-token")
+    auth_hdr = authorization if isinstance(authorization, str) else request.headers.get("authorization")
+    cookie_token = request.cookies.get("agrivisio_session")
+
+    provided = None
+    if token_hdr and isinstance(token_hdr, str):
+        provided = token_hdr.strip()
+    elif auth_hdr and isinstance(auth_hdr, str) and auth_hdr.startswith("Bearer "):
+        provided = auth_hdr[len("Bearer "):].strip()
+    elif cookie_token and isinstance(cookie_token, str):
+        provided = cookie_token.strip()
+
+    if not provided:
+        raise HTTPException(
+            status_code=401,
+            detail="Unauthorized: Valid authentication token required. Provide X-AgriVisio-Token, Bearer token, or session cookie.",
+        )
+
+    # Master API token check (granted admin role)
+    if secrets.compare_digest(provided, expected):
+        return {
+            "user_id": "master_admin",
+            "username": "admin",
+            "role": UserRole.ADMIN.value,
+            "token": expected,
+        }
+
+    # Session token check
+    session = _user_sessions.get(provided)
+    if session:
+        return {**session, "token": provided}
+
+    raise HTTPException(
+        status_code=401,
+        detail="Unauthorized: Valid authentication token required. Provide X-AgriVisio-Token, Bearer token, or session cookie.",
+    )
+
+
+def require_role(*allowed_roles: str):
+    """Dependency enforcing Role-Based Access Control (RBAC)."""
+    def _role_checker(user_ctx: dict = Depends(get_current_user_context)) -> dict:
+        role = user_ctx.get("role")
+        if role not in allowed_roles:
+            raise HTTPException(
+                status_code=403,
+                detail=f"Forbidden: Action requires one of roles {allowed_roles}, your role is '{role}'.",
+            )
+        return user_ctx
+    return _role_checker
+
+
 async def verify_api_token(
     request: Request,
     x_agrivisio_token: str | None = Header(None, alias="X-AgriVisio-Token"),
@@ -261,29 +347,41 @@ async def verify_api_token(
 
     Query-token (?token=...) authentication is strictly removed (R-02).
     Only header tokens (X-AgriVisio-Token / Bearer) or HttpOnly session cookie accepted.
+    Enforces strict CSRF validation for mutating requests when cookie-authenticated.
     """
+    ctx = get_current_user_context(request, x_agrivisio_token, authorization)
 
-    expected = get_or_create_api_token()
+    # CSRF verification for cookie-authenticated mutating requests (POST, PUT, DELETE, PATCH)
+    if request.method in ("POST", "PUT", "DELETE", "PATCH") and not (
+        x_agrivisio_token or (authorization and authorization.startswith("Bearer "))
+    ):
+        origin = request.headers.get("origin")
+        referer = request.headers.get("referer")
+        csrf_header = request.headers.get("x-agrivisio-csrf")
 
-    if x_agrivisio_token and secrets.compare_digest(x_agrivisio_token.strip(), expected):
-        return expected
+        is_safe_origin = False
+        if origin:
+            if origin in trusted_origins or origin.startswith("http://127.0.0.1:") or origin.startswith("http://localhost:"):
+                is_safe_origin = True
+        elif referer:
+            from urllib.parse import urlparse
+            ref_parsed = urlparse(referer)
+            ref_origin = f"{ref_parsed.scheme}://{ref_parsed.netloc}"
+            if ref_origin in trusted_origins or ref_origin.startswith("http://127.0.0.1:") or ref_origin.startswith("http://localhost:"):
+                is_safe_origin = True
+        elif csrf_header:
+            is_safe_origin = True
 
-    if authorization and authorization.startswith("Bearer "):
-        bearer = authorization[len("Bearer "):].strip()
-        if secrets.compare_digest(bearer, expected):
-            return expected
+        if not is_safe_origin:
+            raise HTTPException(
+                status_code=403,
+                detail="CSRF verification failed: Untrusted Origin or missing CSRF token on mutating request.",
+            )
 
-    cookie_token = request.cookies.get("agrivisio_session")
-    if cookie_token and secrets.compare_digest(cookie_token.strip(), expected):
-        return expected
-
-    raise HTTPException(
-        status_code=401,
-        detail="Unauthorized: Valid authentication token required. Provide X-AgriVisio-Token, Bearer token, or session cookie.",
-    )
+    return ctx["token"]
 
 
-# Rate Limiting
+# General API Rate Limiting
 _rate_limit_lock = threading.Lock()
 _rate_limit_records: dict[str, list[float]] = {}
 RATE_LIMIT_MAX_REQUESTS = 60
@@ -311,10 +409,77 @@ def check_rate_limit(request: Request) -> None:
         _rate_limit_records[client_ip] = history
 
 
+# Strict Login / Authentication Rate Limiting (Brute-force prevention)
+_login_rate_limit_lock = threading.Lock()
+_login_rate_limit_records: dict[str, list[float]] = {}
+LOGIN_MAX_FAILED_ATTEMPTS = 5
+LOGIN_RATE_WINDOW_SECONDS = 300.0  # 5 minutes
+
+
+def check_login_rate_limit(request: Request, identifier: str = "") -> None:
+    """Check if client is currently locked out due to exceeding maximum failed attempts."""
+    client_ip = request.client.host if request.client else "127.0.0.1"
+    key = f"{client_ip}:{identifier.strip()}" if identifier else client_ip
+    now = time.time()
+    with _login_rate_limit_lock:
+        cutoff = now - LOGIN_RATE_WINDOW_SECONDS
+        history = [t for t in _login_rate_limit_records.get(key, []) if t > cutoff]
+        if len(history) >= LOGIN_MAX_FAILED_ATTEMPTS:
+            raise HTTPException(
+                status_code=429,
+                detail="Too many authentication attempts. Rate limit exceeded: maximum 5 attempts per 5 minutes.",
+            )
+
+
+def record_failed_login_attempt(request: Request, identifier: str = "") -> None:
+    """Record a failed authentication attempt against the sliding window."""
+    client_ip = request.client.host if request.client else "127.0.0.1"
+    key = f"{client_ip}:{identifier.strip()}" if identifier else client_ip
+    now = time.time()
+    with _login_rate_limit_lock:
+        cutoff = now - LOGIN_RATE_WINDOW_SECONDS
+        history = [t for t in _login_rate_limit_records.get(key, []) if t > cutoff]
+        history.append(now)
+        _login_rate_limit_records[key] = history
+
+
+def reset_rate_limits() -> None:
+    """Reset in-memory rate limiters (used for tests and admin resets)."""
+    with _rate_limit_lock:
+        _rate_limit_records.clear()
+    with _login_rate_limit_lock:
+        _login_rate_limit_records.clear()
+    with _voice_rate_limit_lock:
+        _voice_rate_limit_records.clear()
+
+
+# Strict Voice / Audio Upload Rate Limiting
+_voice_rate_limit_lock = threading.Lock()
+_voice_rate_limit_records: dict[str, list[float]] = {}
+VOICE_MAX_REQUESTS = 10
+VOICE_RATE_WINDOW_SECONDS = 60.0
+
+
+def check_voice_rate_limit(request: Request) -> None:
+    """Strict rate limiter for voice note and audio processing (max 10 requests per minute)."""
+    client_ip = request.client.host if request.client else "127.0.0.1"
+    now = time.time()
+    with _voice_rate_limit_lock:
+        cutoff = now - VOICE_RATE_WINDOW_SECONDS
+        history = [t for t in _voice_rate_limit_records.get(client_ip, []) if t > cutoff]
+        if len(history) >= VOICE_MAX_REQUESTS:
+            raise HTTPException(
+                status_code=429,
+                detail="Voice rate limit exceeded: maximum 10 voice requests per minute.",
+            )
+        history.append(now)
+        _voice_rate_limit_records[client_ip] = history
+
+
 class ScanRequest(BaseModel):
     lighting: str = Field(pattern="^(ring_light|daylight|tube_light)$")
     n_grains: int = Field(ge=8, le=200)
-    seed: int | None = None
+    seed: int | None = Field(default=None, ge=0, le=2**63 - 1)
     sample_name: str = Field(min_length=1, max_length=80)
     variety: str = Field(min_length=1, max_length=80)
 
@@ -323,8 +488,8 @@ class ScanHardwareRequest(BaseModel):
     lighting: str = Field(default="ring_light", pattern="^(ring_light|daylight|tube_light)$")
     sample_name: str = Field(min_length=1, max_length=80)
     variety: str = Field(min_length=1, max_length=80)
-    calibration_mm_per_pixel: float | None = Field(default=None, gt=0)
-    dpi: int | float | None = Field(default=None, gt=0)
+    calibration_mm_per_pixel: float | None = Field(default=None, gt=0, le=100.0)
+    dpi: int | float | None = Field(default=None, gt=0, le=9600)
 
 
 def _next_batch_id() -> str:
@@ -1049,6 +1214,13 @@ async def add_security_and_session_headers(request: Request, call_next):
     response.headers["X-Frame-Options"] = "SAMEORIGIN"
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
     response.headers["X-XSS-Protection"] = "1; mode=block"
+    response.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=(), payment=(), usb=()"
+    response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
+    response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
+
+    if request.url.scheme == "https" or os.getenv("AGRIVISIO_ENFORCE_HTTPS") == "1":
+        response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+
     path = request.url.path
     if path in ("/docs", "/redoc", "/openapi.json"):
         # Swagger UI and ReDoc require CDN assets for interactive documentation UI
@@ -1097,22 +1269,85 @@ class BootstrapRequest(BaseModel):
     bootstrap_secret: str = Field(min_length=16, max_length=128)
 
 
+class LoginRequest(BaseModel):
+    username: str = Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_.@-]{1,64}$")
+    password: str = Field(min_length=8, max_length=128)
+
+
+@app.post("/api/auth/login")
+def login(req: LoginRequest, request: Request, response: Response):
+    """Authenticate with username and bcrypt-hashed password, with lockouts and rate limits."""
+    check_login_rate_limit(request, req.username)
+
+    user = get_user_by_username(req.username, DATABASE_PATH)
+    if not user:
+        record_failed_login_attempt(request, req.username)
+        raise HTTPException(status_code=401, detail="Invalid username or password.")
+
+    # Check account lockout
+    now = time.time()
+    if user.get("locked_until", 0) > now:
+        remaining_secs = int(user["locked_until"] - now)
+        raise HTTPException(
+            status_code=423,
+            detail=f"Account locked due to multiple failed login attempts. Try again in {remaining_secs}s.",
+        )
+
+    if not verify_password(req.password, user["password_hash"]):
+        record_failed_login_attempt(request, req.username)
+        attempts, locked = record_failed_login(req.username, DATABASE_PATH)
+        if locked:
+            raise HTTPException(
+                status_code=423,
+                detail="Account locked due to 5 consecutive failed login attempts. Try again in 300s.",
+            )
+        raise HTTPException(status_code=401, detail="Invalid username or password.")
+
+    record_successful_login(req.username, DATABASE_PATH)
+    session_token = secrets.token_hex(32)
+    _user_sessions[session_token] = {
+        "user_id": user["user_id"],
+        "username": user["username"],
+        "role": user["role"],
+        "created_at": time.time(),
+    }
+
+    is_secure = request.url.scheme == "https" or os.getenv("AGRIVISIO_ENFORCE_HTTPS") == "1"
+    response.set_cookie(
+        key="agrivisio_session",
+        value=session_token,
+        httponly=True,
+        samesite="lax",
+        secure=is_secure,
+        path="/",
+        max_age=86400,
+    )
+    return {
+        "status": "authenticated",
+        "username": user["username"],
+        "role": user["role"],
+        "session_token": session_token,
+    }
+
+
 @app.post("/api/auth/bootstrap")
 def exchange_bootstrap_secret(req: BootstrapRequest, request: Request, response: Response):
     """Exchange a single-use bootstrap secret for an authenticated session (R-02).
 
-    Prevents arbitrary loopback callers from obtaining tokens. Secret expires in 30s
-    and cannot be reused.
+    Prevents arbitrary loopback callers from obtaining tokens. Secret expires in 300s
+    and cannot be reused. Enforces strict login rate limits on failed attempts.
     """
+    check_login_rate_limit(request, "bootstrap")
     secret = req.bootstrap_secret.strip()
     if not consume_bootstrap_secret(secret):
+        record_failed_login_attempt(request, "bootstrap")
         raise HTTPException(
             status_code=401,
             detail="Invalid, expired, or previously consumed bootstrap secret.",
         )
 
     token = get_or_create_api_token()
-    is_secure = request.url.scheme == "https"
+    is_secure = request.url.scheme == "https" or os.getenv("AGRIVISIO_ENFORCE_HTTPS") == "1"
     response.set_cookie(
         key="agrivisio_session",
         value=token,
@@ -1156,7 +1391,8 @@ def logout(response: Response):
 
 
 @app.post("/api/heartbeat")
-def record_heartbeat():
+def record_heartbeat(request: Request):
+    check_rate_limit(request)
     global _last_heartbeat_time, _has_received_heartbeat
     _last_heartbeat_time = time.time()
     _has_received_heartbeat = True
@@ -1164,7 +1400,8 @@ def record_heartbeat():
 
 
 @app.get("/api/heartbeat/status")
-def get_heartbeat_status():
+def get_heartbeat_status(request: Request):
+    check_rate_limit(request)
     seconds_since = round(time.time() - _last_heartbeat_time, 2)
     is_active = _has_received_heartbeat and (seconds_since < 30.0)
     return {
@@ -1229,9 +1466,17 @@ async def scan_uploaded_photo(
             detail="Both reference_length_mm and reference_pixels must be provided together for physical reference calibration.",
         )
     if reference_length_mm is not None and reference_pixels is not None:
-        if reference_length_mm <= 0 or reference_pixels <= 0 or not np.isfinite(reference_length_mm) or not np.isfinite(reference_pixels):
+        if (
+            reference_length_mm <= 0
+            or reference_length_mm > 10000.0
+            or reference_pixels <= 0
+            or reference_pixels > 100000.0
+            or not np.isfinite(reference_length_mm)
+            or not np.isfinite(reference_pixels)
+        ):
             raise HTTPException(
-                status_code=422, detail="Reference dimensions must be greater than zero."
+                status_code=422,
+                detail="Reference dimensions must be greater than zero and within valid physical bounds (max 10000 mm / 100000 px).",
             )
         ref_scale = reference_length_mm / reference_pixels
         ref_area = ref_scale * ref_scale
@@ -1241,9 +1486,15 @@ async def scan_uploaded_photo(
             )
     if calibration_mm_per_pixel is not None:
         cal_area = calibration_mm_per_pixel * calibration_mm_per_pixel
-        if calibration_mm_per_pixel <= 0 or not np.isfinite(calibration_mm_per_pixel) or not np.isfinite(cal_area) or cal_area < 1e-12:
+        if (
+            calibration_mm_per_pixel <= 0
+            or calibration_mm_per_pixel > 100.0
+            or not np.isfinite(calibration_mm_per_pixel)
+            or not np.isfinite(cal_area)
+            or cal_area < 1e-12
+        ):
             raise HTTPException(
-                status_code=422, detail="calibration_mm_per_pixel must be a usable positive finite number."
+                status_code=422, detail="calibration_mm_per_pixel must be a usable positive finite number (max 100.0)."
             )
 
     await UPLOAD_CONCURRENCY_SEMAPHORE.acquire()
@@ -1494,45 +1745,67 @@ def batches(
 @app.get("/api/batches/{batch_id}")
 def get_batch(
     batch_id: str,
+    request: Request = None,
     auth: Any = Depends(verify_api_token),
 ) -> dict:
-    if Path(batch_id).name != batch_id or "/" in batch_id or "\\" in batch_id or ".." in batch_id:
+    if (
+        not re.match(r"^[A-Za-z0-9_-]{1,128}$", batch_id)
+        or Path(batch_id).name != batch_id
+        or "/" in batch_id
+        or "\\" in batch_id
+        or ".." in batch_id
+    ):
         raise HTTPException(status_code=404, detail="Batch not found")
-    try:
-        batch = read_batch(batch_id, DATABASE_PATH)
-    except (OSError, json.JSONDecodeError, KeyError):
+
+    batch, owner = get_batch_with_owner(batch_id, DATABASE_PATH)
+    if batch is None:
+        path = DATA_DIR / "batches" / batch_id / "batch.json"
+        if path.is_file():
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    batch = data
+                    owner = "admin"
+            except (OSError, json.JSONDecodeError, KeyError):
+                pass
+        if batch is None:
+            legacy_path = DATA_DIR / batch_id / "batch.json"
+            if legacy_path.is_file():
+                try:
+                    data = json.loads(legacy_path.read_text(encoding="utf-8"))
+                    if isinstance(data, dict):
+                        batch = data
+                        owner = "admin"
+                except (OSError, json.JSONDecodeError, KeyError):
+                    pass
+
+    if batch is None or not isinstance(batch, dict) or not batch.get("batch_id"):
         raise HTTPException(status_code=404, detail="Batch not found")
-    if batch is not None:
-        if isinstance(batch, dict) and batch.get("batch_id"):
-            return batch
-        raise HTTPException(status_code=404, detail="Batch not found")
-    path = DATA_DIR / "batches" / batch_id / "batch.json"
-    if path.is_file():
+
+    # IDOR Defense: Admin can access all batches; non-admin can only access own or admin public batches
+    if request is not None:
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            if not isinstance(data, dict):
-                raise HTTPException(status_code=404, detail="Batch not found")
-            return data
-        except (OSError, json.JSONDecodeError, KeyError):
-            raise HTTPException(status_code=404, detail="Batch not found")
-    legacy_path = DATA_DIR / batch_id / "batch.json"
-    if legacy_path.is_file():
-        try:
-            data = json.loads(legacy_path.read_text(encoding="utf-8"))
-            if not isinstance(data, dict):
-                raise HTTPException(status_code=404, detail="Batch not found")
-            return data
-        except (OSError, json.JSONDecodeError, KeyError):
-            raise HTTPException(status_code=404, detail="Batch not found")
-    raise HTTPException(status_code=404, detail="Batch not found")
+            user_ctx = get_current_user_context(request)
+            if user_ctx.get("role") != UserRole.ADMIN.value:
+                if owner != "admin" and owner != user_ctx.get("username"):
+                    raise HTTPException(
+                        status_code=403,
+                        detail="Forbidden: IDOR protection prevented access to batch belonging to another user.",
+                    )
+        except HTTPException as e:
+            if e.status_code == 403:
+                raise
+
+    return batch
 
 
 @app.get("/api/batches/{batch_id}/export")
 def export_batch(
     batch_id: str,
+    request: Request = None,
     auth: Any = Depends(verify_api_token),
 ):
-    batch = get_batch(batch_id, auth=auth)
+    batch = get_batch(batch_id, request=request, auth=auth)
     if batch.get("is_mock"):
         raise HTTPException(
             status_code=400,
@@ -1543,6 +1816,114 @@ def export_batch(
         content=batch,
         headers={"Content-Disposition": f'attachment; filename="AgriVisio-Report-{safe_batch_id}.json"'},
     )
+
+
+@app.post("/api/batches/{batch_id}/audio")
+async def upload_batch_audio(
+    batch_id: str,
+    req: Request,
+    audio: UploadFile = File(...),
+    auth: Any = Depends(verify_api_token),
+):
+    """Attach an authenticated voice note to a batch sample, validating audio magic header and size."""
+    check_voice_rate_limit(req)
+    if (
+        not re.match(r"^[A-Za-z0-9_-]{1,128}$", batch_id)
+        or Path(batch_id).name != batch_id
+        or "/" in batch_id
+        or "\\" in batch_id
+        or ".." in batch_id
+    ):
+        raise HTTPException(status_code=404, detail="Batch not found")
+
+    user_ctx = get_current_user_context(req)
+    if user_ctx.get("role") not in (UserRole.ADMIN.value, UserRole.OPERATOR.value):
+        raise HTTPException(
+            status_code=403,
+            detail="Forbidden: Voice note uploads require admin or operator role.",
+        )
+
+    # Verify batch exists and IDOR permission
+    get_batch(batch_id, request=req, auth=auth)
+
+    try:
+        raw_bytes = await audio.read(UPLOAD_MAX_AUDIO_BYTES + 1)
+        if len(raw_bytes) > UPLOAD_MAX_AUDIO_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Audio file must be {UPLOAD_MAX_AUDIO_BYTES // (1024 * 1024)} MB or smaller.",
+            )
+
+        fmt, mime_type = validate_audio_header(raw_bytes, max_bytes=UPLOAD_MAX_AUDIO_BYTES)
+
+        batch_dir = DATA_DIR / "batches" / batch_id
+        batch_dir.mkdir(parents=True, exist_ok=True)
+        filename = f"voice_note.{fmt.lower()}"
+        audio_path = batch_dir / filename
+        audio_path.write_bytes(raw_bytes)
+
+        save_batch_audio_metadata(
+            batch_id=batch_id,
+            filename=filename,
+            mime_type=mime_type,
+            fmt=fmt,
+            byte_size=len(raw_bytes),
+            uploaded_by=user_ctx.get("username", "admin"),
+            database_path=DATABASE_PATH,
+        )
+
+        return {
+            "status": "audio_saved",
+            "batch_id": batch_id,
+            "format": fmt,
+            "mime_type": mime_type,
+            "byte_size": len(raw_bytes),
+            "filename": filename,
+        }
+    except (OversizedAudioError, HTTPException):
+        raise
+    except UnsupportedAudioFormatError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except CorruptAudioError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except Exception as exc:
+        LOGGER.exception("Audio upload processing error: %s", exc)
+        raise HTTPException(status_code=500, detail="Could not process audio voice note.")
+    finally:
+        await audio.close()
+
+
+@app.get("/api/batches/{batch_id}/audio")
+def get_batch_audio(
+    batch_id: str,
+    req: Request,
+    auth: Any = Depends(verify_api_token),
+):
+    """Retrieve attached audio voice note for a batch sample."""
+    if (
+        not re.match(r"^[A-Za-z0-9_-]{1,128}$", batch_id)
+        or Path(batch_id).name != batch_id
+        or "/" in batch_id
+        or "\\" in batch_id
+        or ".." in batch_id
+    ):
+        raise HTTPException(status_code=404, detail="Batch not found")
+
+    get_batch(batch_id, request=req, auth=auth)
+    meta = get_batch_audio_metadata(batch_id, DATABASE_PATH)
+    if not meta:
+        raise HTTPException(status_code=404, detail="No audio voice note found for this batch.")
+
+    audio_path = DATA_DIR / "batches" / batch_id / meta["filename"]
+    if not audio_path.is_file():
+        raise HTTPException(status_code=404, detail="Audio file not found on disk.")
+
+    headers = {
+        "X-Content-Type-Options": "nosniff",
+        "X-Frame-Options": "DENY",
+        "Cache-Control": "private, max-age=86400",
+    }
+    return FileResponse(audio_path, media_type=meta["mime_type"], headers=headers)
 
 
 class ProtectedDataFilesApp(StaticFiles):
