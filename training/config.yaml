@@ -1,0 +1,72 @@
+# AgriVisio GPU-Accelerated Training Configuration
+project:
+  name: AgriVisio
+  classes:
+    - good
+    - broken
+    - chalky
+    - discolored
+  feature_names:
+    - length_mm
+    - width_mm
+    - lb_ratio
+    - chalk_fraction
+    - mean_red
+    - mean_green
+    - mean_blue
+    - saturation
+
+dataset:
+  # Supported sources: "auto" (detect real dataset first), "folder", "csv", "scenes", "simulator"
+  source: auto
+  # Default path for real labeled datasets (folder-per-class or annotations.csv)
+  dataset_dir: data/training_dataset
+  # Fallback mm_per_pixel when calibrating uncalibrated crops (matches DEFAULT_FALLBACK_SCALE)
+  default_mm_per_pixel: 0.12
+  # Split ratios (grouped by source image / batch / session to prevent leakage)
+  val_size: 0.15
+  test_size: 0.15
+  min_samples_per_class: 5
+  imbalance_warn_ratio: 5.0
+  # Simulator settings (used ONLY when dataset.source is explicitly set to "simulator")
+  simulator:
+    scene_count: 60
+    grains_per_scene: 80
+
+hardware:
+  prefer_gpu: true
+  # Max fraction of VRAM to target when auto-sizing batches
+  vram_target_fraction: 0.70
+  num_workers: auto
+  pin_memory: true
+  mixed_precision: true
+
+training:
+  seed: 1729
+  # Framework: "auto" (XGBoost CUDA if GPU available else Scikit-learn), "xgboost", "sklearn"
+  framework: auto
+  # XGBoost GPU hyperparameters (analogous to epochs/lr/batch_size)
+  epochs: 800
+  learning_rate: 0.04
+  max_depth: 6
+  subsample: 0.85
+  colsample_bytree: 0.85
+  early_stopping_rounds: 40
+  batch_size: auto
+  # Scikit-learn CPU fallback hyperparameters
+  n_estimators: 300
+  min_samples_leaf: 2
+  # Optical augmentation on extracted features/images (kept conservative to preserve physical defects)
+  augmentation:
+    enabled: true
+    brightness_jitter_max: 0.08
+    color_temp_shift_max: 8.0
+
+paths:
+  logs_dir: training/logs
+  checkpoints_dir: training/checkpoints
+  reports_dir: training/reports
+  exports_dir: training/exports
+  backups_dir: training/backups
+  production_model: backend/model.joblib
+  production_manifest: backend/model_manifest.json

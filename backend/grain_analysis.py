@@ -419,11 +419,18 @@ def _split_touching_grains(
     min_area: int | None = None,
     return_rejections: bool = False,
 ) -> list[np.ndarray] | tuple[list[np.ndarray], int]:
-    """Split touching foreground grains using distance-transform watershed."""
+    """Split touching foreground grains using smoothed distance-transform watershed."""
     height, width = foreground.shape
-    distance = cv2.distanceTransform(foreground, cv2.DIST_L2, 5)
+    raw_distance = cv2.distanceTransform(foreground, cv2.DIST_L2, 5)
+    # Smooth distance field to prevent minor boundary bumps on a single grain from spawning multiple seeds
+    distance = cv2.GaussianBlur(raw_distance, (5, 5), 0)
     if seed_spacing is None:
-        seed_spacing = min(15, max(9, round(min(height, width) * 0.018)))
+        # Estimate typical grain half-width from positive distance ridge so side-by-side grains split cleanly
+        # while smoothed distance ridges avoid over-splitting a single grain.
+        pos_dist = distance[foreground > 0]
+        typical_half_w = float(np.percentile(pos_dist, 75)) if pos_dist.size > 0 else 6.0
+        seed_spacing = max(9, min(19, int(round(typical_half_w * 1.45))))
+        min_distance = max(min_distance, typical_half_w * 0.40)
     if min_area is None:
         min_area = MIN_GRAIN_AREA
     seed_kernel = cv2.getStructuringElement(
@@ -617,6 +624,20 @@ def segment_grains(
     else:
         gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
         blurred = cv2.GaussianBlur(gray, BLUR_KERNEL_SIZE, 0)
+        # Estimate smooth local background via fast downscaled morphological opening
+        # to suppress uneven tray glare / blank-area reflections without affecting grains.
+        small_w = max(16, width // 4)
+        small_h = max(16, height // 4)
+        gray_small = cv2.resize(blurred, (small_w, small_h), interpolation=cv2.INTER_AREA)
+        bg_k = max(15, (min(small_w, small_h) // 5) | 1)
+        bg_small = cv2.morphologyEx(
+            gray_small,
+            cv2.MORPH_OPEN,
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (bg_k, bg_k)),
+        )
+        local_bg = cv2.resize(bg_small, (width, height), interpolation=cv2.INTER_LINEAR)
+        tophat = cv2.subtract(blurred, local_bg)
+
         otsu_threshold, _ = cv2.threshold(
             blurred[:, :card_start], 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU
         )
@@ -628,6 +649,9 @@ def segment_grains(
         )
         mask = np.zeros((height, width), dtype=np.uint8)
         mask[:, :card_start] = left_mask
+        # Reject dim blank-area specular glare that lacks sharp local contrast above the tray
+        # without ever punching holes in bright dense grain clusters.
+        mask[(tophat < 18) & (blurred < max(otsu_threshold, MIN_THRESHOLD_BRIGHTNESS) + 25)] = 0
         opened = cv2.morphologyEx(mask, cv2.MORPH_OPEN, opening_kernel)
         if split_touching:
             # Suppress tray specular glare (bluish tray reflection vs warm grains)
@@ -638,10 +662,43 @@ def segment_grains(
             )
             opened[tray_glare] = 0
 
-            contours, ws_dropped = _split_touching_grains(
-                image_bgr, opened, min_area=min_area_pixels, return_rejections=True
-            )
-            valid_contours, rej_count, breakdown = _filter_contours(contours)
+            # Only run watershed on merged/touching components; keep isolated single grains 1:1
+            comp_n, comp_lbls, comp_stats, _ = cv2.connectedComponentsWithStats(opened, connectivity=8)
+            valid_areas = [
+                int(comp_stats[cid, cv2.CC_STAT_AREA])
+                for cid in range(1, comp_n)
+                if comp_stats[cid, cv2.CC_STAT_AREA] >= min_area_pixels
+            ]
+            median_area = float(np.median(valid_areas)) if valid_areas else float(min_area_pixels)
+
+            single_contours: list[np.ndarray] = []
+            touching_mask = np.zeros_like(opened)
+            for cid in range(1, comp_n):
+                x, y, cw, ch, area = comp_stats[cid]
+                if area < max(1, int(min_area_pixels * 0.70)) or x + cw >= card_start:
+                    continue
+                sub = np.where(comp_lbls[y : y + ch, x : x + cw] == cid, 255, 0).astype(np.uint8)
+                found, _ = cv2.findContours(sub, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE, offset=(int(x), int(y)))
+                if not found:
+                    continue
+                c = max(found, key=cv2.contourArea)
+                hull_area = float(cv2.contourArea(cv2.convexHull(c)))
+                solidity = float(area / hull_area) if hull_area > 0 else 1.0
+                if area > median_area * 1.55 or solidity < 0.78:
+                    touching_mask[y : y + ch, x : x + cw] = cv2.bitwise_or(
+                        touching_mask[y : y + ch, x : x + cw], sub
+                    )
+                else:
+                    single_contours.append(c)
+
+            ws_contours: list[np.ndarray] = []
+            ws_dropped = 0
+            if cv2.countNonZero(touching_mask) > 0:
+                ws_contours, ws_dropped = _split_touching_grains(
+                    image_bgr, touching_mask, min_area=min_area_pixels, return_rejections=True
+                )
+
+            valid_contours, rej_count, breakdown = _filter_contours(single_contours + ws_contours)
             if ws_dropped > 0:
                 breakdown["below_min_pixel_area_watershed"] = ws_dropped
             sorted_contours = sorted(valid_contours, key=lambda contour: cv2.minAreaRect(contour)[0][0])
@@ -881,7 +938,7 @@ def _analyze_image(
         ]
         probabilities = model.predict_proba(features)
         classes = list(model.classes_)
-        for grain_id, ((measurement, _), row_probabilities) in enumerate(
+        for grain_id, ((measurement, grain_sat), row_probabilities) in enumerate(
             zip(details, probabilities), start=1
         ):
             # Broken threshold matches 75% whole-grain agronomic standard
@@ -923,8 +980,13 @@ def _analyze_image(
                 ml_conf = float(row_probabilities[best_index])
 
                 # Adhere strictly to agronomic grading standards (IRRI / USDA / ISO 7301):
-                # 1. Discoloration / microbial stain
-                if ml_label == "discolored" or (mean_r > mean_b + 55 and mean_g < 190):
+                # 1. Discoloration / microbial stain (guard healthy warm-cream grains from white-balance false positives)
+                physically_discolored = (
+                    (mean_intensity < 155.0)
+                    or (mean_r > mean_b + 50 and mean_g < 190)
+                    or (grain_sat > 58.0 and mean_r > mean_b + 38)
+                )
+                if physically_discolored or (ml_label == "discolored" and (mean_intensity < 170.0 or mean_r > mean_b + 45 or grain_sat > 52.0)):
                     label = "discolored"
                     confidence = ml_conf if ml_label == "discolored" else 0.91
                     reason_text = _reason(

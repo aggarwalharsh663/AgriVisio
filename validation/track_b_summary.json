@@ -1,0 +1,32 @@
+{
+  "ground_truth_present": false,
+  "samples": [
+    {
+      "file": "sample_1.jpg",
+      "total_detected": 498,
+      "counts": {
+        "broken": 162,
+        "discolored": 1,
+        "good": 323,
+        "chalky": 12
+      },
+      "mean_confidence": 0.9572,
+      "low_confidence_count": 5,
+      "median_length_px": 38.6,
+      "annotated_image": ""
+    },
+    {
+      "file": "sample_2.jpg",
+      "total_detected": 262,
+      "counts": {
+        "good": 167,
+        "broken": 78,
+        "discolored": 17
+      },
+      "mean_confidence": 0.9634,
+      "low_confidence_count": 4,
+      "median_length_px": 53.3,
+      "annotated_image": ""
+    }
+  ]
+}

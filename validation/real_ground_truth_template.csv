@@ -1,0 +1,3 @@
+image_file,grain_id,true_label,true_length_mm,variety,lighting,camera
+sample_1.jpg,1,good,,basmati,indoor_led,smartphone
+sample_2.jpg,1,good,,basmati,indoor_led,smartphone

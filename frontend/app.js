@@ -437,19 +437,25 @@
 			batch.calibration?.calibration_status === "CALIBRATED" ||
 			batch.calibration?.calibrated === true
 		);
+		const isUncalibrated = Boolean(
+			batch.calibration?.calibration_status === "UNCALIBRATED" ||
+			batch.calibration?.status === "uncalibrated" ||
+			(uploadedPhoto && !isCalibrated)
+		);
+		const scaleMmPerPx = Number(batch.calibration?.mm_per_pixel) > 0 ? Number(batch.calibration.mm_per_pixel) : 0.12;
 		const uncalBanner = document.querySelector("#uncalibrated-warning-banner");
 		if (uncalBanner) {
-			const isUncal = Boolean(
-				batch.calibration?.calibration_status === "UNCALIBRATED" ||
-				batch.calibration?.status === "uncalibrated" ||
-				(uploadedPhoto && !isCalibrated)
-			);
-			uncalBanner.style.display = isUncal ? "flex" : "none";
-			uncalBanner.hidden = !isUncal;
+			uncalBanner.style.display = isUncalibrated ? "flex" : "none";
+			uncalBanner.hidden = !isUncalibrated;
 		}
 
-		document.querySelector("#mean-length").textContent = Number(summary.mean_length_mm).toFixed(2);
-		document.querySelector("#mean-width").textContent = Number(summary.mean_width_mm).toFixed(2);
+		if (isUncalibrated) {
+			document.querySelector("#mean-length").textContent = `${(Number(summary.mean_length_mm) / scaleMmPerPx).toFixed(1)} px`;
+			document.querySelector("#mean-width").textContent = `${(Number(summary.mean_width_mm) / scaleMmPerPx).toFixed(1)} px`;
+		} else {
+			document.querySelector("#mean-length").textContent = Number(summary.mean_length_mm).toFixed(2);
+			document.querySelector("#mean-width").textContent = Number(summary.mean_width_mm).toFixed(2);
+		}
 		document.querySelector("#summary-good").textContent = `${summary.percent.good ?? 0}%`;
 		document.querySelector("#mean-confidence").textContent = `${Math.round(Number(summary.mean_confidence || 0) * 100)}%`;
 		const lowConf = Number(summary.low_confidence_count || 0);
@@ -473,11 +479,11 @@
 				document.querySelector("#validation-note").textContent = "calibrated against reference target";
 				document.querySelector("#report-note-text").innerHTML = `<strong>Uploaded photo · calibrated measurements.</strong> Scale: ${calScaleStr} mm/pixel (${escapeHtml(batch.calibration?.calibration_reference_type || "calibrated reference")}). Grain classes come from optical analysis. This is an optical assessment report.`;
 			} else {
-				document.querySelector("#mean-length-note").textContent = "estimated mm · assumed scale";
-				document.querySelector("#mean-width-note").textContent = "estimated mm · assumed scale";
-				document.querySelector("#length-chart-footnote").textContent = "Estimated millimetres · assumed 0.12 mm/pixel";
+				document.querySelector("#mean-length-note").textContent = "pixels (uncalibrated)";
+				document.querySelector("#mean-width-note").textContent = "pixels (uncalibrated)";
+				document.querySelector("#length-chart-footnote").textContent = "Length in pixels · uncalibrated (no reference card)";
 				document.querySelector("#validation-note").textContent = "not available for uploaded photos (no ground truth)";
-				document.querySelector("#report-note-text").innerHTML = "<strong>Uploaded photo · estimated measurements.</strong> Millimetres assume 0.12 mm/pixel because no calibration card was provided. Grain classes come from a model trained on simulated samples; validation against photo ground truth is unavailable. The camera and chamber remain simulated; this is not a laboratory result.";
+				document.querySelector("#report-note-text").innerHTML = "<strong>Uploaded photo · uncalibrated pixel measurements.</strong> Displayed in pixels (px) because no physical calibration card was provided. Grain classes come from optical analysis; validation against real-photo ground truth is not yet verified.";
 			}
 		} else {
 			document.querySelector("#mean-length-note").textContent = "millimetres";
@@ -559,7 +565,13 @@
 			row.className = `grain-row${grain.id === selectedGrainId ? " is-highlighted" : ""}`;
 			row.setAttribute("aria-label", `Grain ${grain.id}, ${grain.label}, confidence ${Math.round(Number(grain.confidence) * 100)} percent. Select to highlight on detection image.`);
 			const confidence = Math.round(Number(grain.confidence || 0) * 100);
-			const cells = [String(grain.id), categories.find(({ key }) => key === grain.label)?.label || grain.label, Number(grain.length_mm).toFixed(2), Number(grain.width_mm).toFixed(2)];
+			const lenText = isUncalibrated
+				? `${(Number(grain.length_mm) / scaleMmPerPx).toFixed(1)} px`
+				: Number(grain.length_mm).toFixed(2);
+			const widText = isUncalibrated
+				? `${(Number(grain.width_mm) / scaleMmPerPx).toFixed(1)} px`
+				: Number(grain.width_mm).toFixed(2);
+			const cells = [String(grain.id), categories.find(({ key }) => key === grain.label)?.label || grain.label, lenText, widText];
 			cells.forEach((value, index) => {
 				const cell = document.createElement("td");
 				if (index === 1) {
@@ -654,7 +666,11 @@
 				}
 			},
 		});
-		const histogram = makeHistogram(batch.grains.map((grain) => Number(grain.length_mm)).filter(Number.isFinite));
+		const histogram = makeHistogram(
+			batch.grains
+				.map((grain) => isUncalibrated ? Number(grain.length_mm) / scaleMmPerPx : Number(grain.length_mm))
+				.filter(Number.isFinite)
+		);
 		const lengthChart = new window.Chart(document.querySelector("#length-chart"), {
 			type: "bar",
 			data: {
@@ -920,19 +936,20 @@
 
 		const isMockData = Boolean(currentBatch?.is_mock || currentBatch?.simulated);
 		const isUncalibrated = Boolean(currentBatch?.calibration?.calibration_status === "UNCALIBRATED" || currentBatch?.calibration?.status === "uncalibrated");
+		const reportScale = Number(currentBatch?.calibration?.mm_per_pixel) > 0 ? Number(currentBatch.calibration.mm_per_pixel) : 0.12;
 
 		const grains = currentBatch?.grains || [];
 		let rowsHtml = "";
 		for (const g of grains) {
 			const label = categories.find(c => c.key === g.label)?.label || g.label;
 			const conf = Math.round(Number(g.confidence || 0) * 100);
-			const len = Number(g.length_mm).toFixed(2);
-			const wid = Number(g.width_mm).toFixed(2);
+			const len = isUncalibrated ? `${(Number(g.length_mm) / reportScale).toFixed(1)} px` : `${Number(g.length_mm).toFixed(2)} mm`;
+			const wid = isUncalibrated ? `${(Number(g.width_mm) / reportScale).toFixed(1)} px` : `${Number(g.width_mm).toFixed(2)} mm`;
 			rowsHtml += `<tr>
 				<td>${escapeHtml(g.id)}</td>
 				<td><strong>${escapeHtml(label)}</strong></td>
-				<td>${escapeHtml(len)} mm</td>
-				<td>${escapeHtml(wid)} mm</td>
+				<td>${escapeHtml(len)}</td>
+				<td>${escapeHtml(wid)}</td>
 				<td>${conf}%</td>
 				<td><small>${escapeHtml(g.reason || "")}</small></td>
 			</tr>`;
