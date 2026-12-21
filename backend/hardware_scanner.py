@@ -16,9 +16,17 @@ import cv2
 import numpy as np
 from PIL import Image
 
+from backend.grain_analysis import validate_scale
+
 LOGGER = logging.getLogger("agrivisio_hardware_scanner")
 
-ESTIMATED_MM_PER_PIXEL = 0.12
+# Plausible flatbed-scanner resolution range. Metadata or explicit DPI
+# outside it is treated as unverifiable, never as a calibration.
+MIN_SCANNER_DPI = 25.0
+MAX_SCANNER_DPI = 12000.0
+# Editor-default metadata densities: image editors stamp 72/96 DPI on
+# files that were never near a scanner, so they prove nothing about scale.
+EDITOR_DEFAULT_DPI = (72.0, 96.0)
 
 
 def extract_dpi_from_image(
@@ -29,8 +37,10 @@ def extract_dpi_from_image(
 
     Supports EXIF (tags 0x011A, 0x011B, 0x0128), JFIF density, and standard image formats
     (JPEG, PNG, TIFF). Validates that DPI values are positive, finite numbers within
-    physical hardware bounds (10 to 24000 DPI). Rejects missing, zero, negative, or
-    corrupted metadata by returning None.
+    plausible scanner bounds (25 to 12000 DPI). Rejects missing, zero, negative,
+    corrupted, or editor-default (exactly 72/96 DPI on both axes) metadata by
+    returning None: editor defaults are stamped on files that were never scanned
+    and cannot calibrate millimetre measurements.
     """
     if raw_bytes is None and file_path is None:
         return None
@@ -60,7 +70,11 @@ def extract_dpi_from_image(
                 pass
 
         # 2. Check explicit EXIF tags (0x011A=XResolution, 0x011B=YResolution, 0x0128=ResolutionUnit)
-        if xdpi is None or ydpi is None:
+        # Also runs when JFIF only carried an editor default, so a real
+        # EXIF scanner resolution is not masked by a stamped 72/96.
+        if xdpi is None or ydpi is None or (
+            xdpi in EDITOR_DEFAULT_DPI and ydpi in EDITOR_DEFAULT_DPI
+        ):
             try:
                 exif = im.getexif()
                 if exif and (0x011A in exif and 0x011B in exif):
@@ -95,7 +109,12 @@ def extract_dpi_from_image(
             return None
 
         # Hardware plausibility check: scanners operate between 25 and 12000 DPI
-        if not (10.0 <= xdpi <= 24000.0 and 10.0 <= ydpi <= 24000.0):
+        if not (MIN_SCANNER_DPI <= xdpi <= MAX_SCANNER_DPI
+                and MIN_SCANNER_DPI <= ydpi <= MAX_SCANNER_DPI):
+            return None
+
+        # Editor-default density on both axes is not scanner provenance.
+        if xdpi in EDITOR_DEFAULT_DPI and ydpi in EDITOR_DEFAULT_DPI:
             return None
 
         # Round near-integers (e.g. PNG 299.9994 -> 300.0)
@@ -122,6 +141,13 @@ def calculate_scanner_scale(
 
     if dpi_x <= 0 or dpi_y <= 0 or not np.isfinite(dpi_x) or not np.isfinite(dpi_y):
         raise ValueError("Scanner DPI must be a positive finite number.")
+    if not (MIN_SCANNER_DPI <= dpi_x <= MAX_SCANNER_DPI
+            and MIN_SCANNER_DPI <= dpi_y <= MAX_SCANNER_DPI):
+        raise ValueError(
+            f"Scanner DPI must be between {MIN_SCANNER_DPI:g} and "
+            f"{MAX_SCANNER_DPI:g}; got {dpi_x:g}x{dpi_y:g}. "
+            "Check for a unit mistake."
+        )
 
     eff_dpi_x = float(dpi_x)
     eff_dpi_y = float(dpi_y)
@@ -197,23 +223,23 @@ def resolve_scanner_calibration(
 
     If 300 DPI (or another valid DPI) is confirmed from image metadata or scanner driver,
     returns CALIBRATED with verified scale. If scanner resolution cannot be verified,
-    returns UNCALIBRATED with estimated scale 0.12 mm/pixel without falsely claiming calibration.
+    returns UNCALIBRATED with mm_per_pixel=None; downstream reports
+    estimated millimetres at the assumed scale 0.12 mm/px, marked as
+    estimates (never dressed up as calibrated).
     """
     # 1. Direct explicit scale override (if caller supplied calibrated mm_per_pixel)
     if explicit_scale is not None:
         try:
-            s = float(explicit_scale)
-            if s > 0 and np.isfinite(s):
-                scale_disp = s if s < 0.0001 else round(s, 5)
-                return {
-                    "calibration_status": "CALIBRATED",
-                    "calibration_reference_type": "DIRECT_SCALE_INPUT",
-                    "mm_per_pixel": scale_disp,
-                    "scale_x": s,
-                    "scale_y": s,
-                    "scanner_dpi": None,
-                    "is_anisotropic": False,
-                }
+            scale_x, scale_y = validate_scale(explicit_scale)
+            return {
+                "calibration_status": "CALIBRATED",
+                "calibration_reference_type": "DIRECT_SCALE_INPUT",
+                "mm_per_pixel": round(scale_x, 5),
+                "scale_x": scale_x,
+                "scale_y": scale_y,
+                "scanner_dpi": None,
+                "is_anisotropic": scale_x != scale_y,
+            }
         except (ValueError, TypeError):
             pass
 
@@ -241,13 +267,14 @@ def resolve_scanner_calibration(
             current_shape = image.shape[:2] if image is not None else None
             return calculate_scanner_scale(dx, dy, current_shape, original_shape)
 
-    # 4. Scanner resolution cannot be verified -> fail safe, do not falsely claim calibration
+    # 4. Scanner resolution cannot be verified -> no verified scale;
+    # downstream reports estimated mm at the assumed 0.12 mm/px.
     return {
         "calibration_status": "UNCALIBRATED",
         "calibration_reference_type": "DEFAULT_ESTIMATE",
-        "mm_per_pixel": ESTIMATED_MM_PER_PIXEL,
-        "scale_x": ESTIMATED_MM_PER_PIXEL,
-        "scale_y": ESTIMATED_MM_PER_PIXEL,
+        "mm_per_pixel": None,
+        "scale_x": None,
+        "scale_y": None,
         "scanner_dpi": None,
         "is_anisotropic": False,
     }
@@ -349,13 +376,17 @@ $imageFile = $item.Transfer("{B96B3CAE-0728-11D3-9D7B-0000F81EF32E}")
 if (Test-Path $outputPath) { Remove-Item $outputPath -Force }
 $imageFile.SaveFile($outputPath)
 
-$actualXRes = 300
-$actualYRes = 300
+$actualXRes = $null
+$actualYRes = $null
 foreach ($prop in $item.Properties) {
     if ($prop.PropertyID -eq 6147) { $actualXRes = [int]$prop.Value }
     if ($prop.PropertyID -eq 6148) { $actualYRes = [int]$prop.Value }
 }
-Write-Output "SCAN_OK:XRES=${actualXRes}:YRES=${actualYRes}"
+if ($null -ne $actualXRes -and $null -ne $actualYRes) {
+    Write-Output "SCAN_OK:XRES=${actualXRes}:YRES=${actualYRes}"
+} else {
+    Write-Output "SCAN_OK:XRES=UNKNOWN:YRES=UNKNOWN"
+}
 """
     env = os.environ.copy()
     env["AGRIVISIO_SCAN_OUTPUT"] = temp_path
@@ -432,6 +463,12 @@ def acquire_hardware_scan(timeout: float = 90.0) -> Tuple[np.ndarray, bytes]:
         # If scanner returned non-JPEG (e.g. BMP), normalize to JPEG while preserving scan DPI
         is_jpeg = raw_bytes.startswith(b"\xff\xd8\xff")
         embedded_dpi = extract_dpi_from_image(raw_bytes=raw_bytes)
+        if readback_dpi is not None and not (
+            MIN_SCANNER_DPI <= readback_dpi[0] <= MAX_SCANNER_DPI
+            and MIN_SCANNER_DPI <= readback_dpi[1] <= MAX_SCANNER_DPI
+        ):
+            # Implausible driver readback is unverified, not a calibration.
+            readback_dpi = None
         effective_dpi = embedded_dpi or readback_dpi
 
         if not is_jpeg or embedded_dpi is None:

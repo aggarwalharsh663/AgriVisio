@@ -9,13 +9,6 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import pandas as pd
-import sys
-from pathlib import Path
-
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
-
 from fastapi.testclient import TestClient
 
 from backend import main as backend_main
@@ -32,14 +25,14 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 def _run_scans() -> list[dict]:
     """Call the real scan endpoint while keeping generated files temporary."""
     rows = []
-    with tempfile.TemporaryDirectory(prefix="agrivisio_experiment_") as temp_dir:
+    with tempfile.TemporaryDirectory(prefix="agriscan_experiment_") as temp_dir:
         temp_root = Path(temp_dir)
         original_data_dir = backend_main.DATA_DIR
         original_database_path = backend_main.DATABASE_PATH
         original_mock_setting = os.environ.get("MOCK")
         backend_main.DATA_DIR = temp_root / "data"
         backend_main.DATA_DIR.mkdir()
-        backend_main.DATABASE_PATH = temp_root / "agrivisio.sqlite3"
+        backend_main.DATABASE_PATH = temp_root / "agriscan.sqlite3"
         os.environ["MOCK"] = "0"
 
         try:
@@ -48,7 +41,6 @@ def _run_scans() -> list[dict]:
                     for lighting in LIGHTINGS:
                         response = client.post(
                             "/api/scan",
-                            headers={"X-AgriVisio-Token": backend_main.get_api_token()},
                             json={
                                 "lighting": lighting,
                                 "n_grains": N_GRAINS,

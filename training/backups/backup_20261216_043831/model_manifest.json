@@ -1,0 +1,135 @@
+{
+  "artifact_name": "model.joblib",
+  "model_file": "model.joblib",
+  "model_version": "2.0.0-20261216_022917",
+  "architecture": "xgboost-cuda (3.4.1)",
+  "framework_version": "xgboost==3.4.1",
+  "sha256": "28f5f9e9067e3449cbc500858e234ce5d8f93edc4e78245ebeed6854636b5745",
+  "size_bytes": 761348,
+  "classes": [
+    "good",
+    "broken",
+    "chalky",
+    "discolored"
+  ],
+  "class_mapping": {
+    "good": 0,
+    "broken": 1,
+    "chalky": 2,
+    "discolored": 3
+  },
+  "feature_names": [
+    "length_mm",
+    "width_mm",
+    "lb_ratio",
+    "chalk_fraction",
+    "mean_red",
+    "mean_green",
+    "mean_blue",
+    "saturation"
+  ],
+  "training_date": "2026-12-16T02:29:38.404483+00:00",
+  "dataset_fingerprint": "2f77b20bc3899756",
+  "training_config": {
+    "framework": "xgboost",
+    "device": "CUDA",
+    "seed": 1729,
+    "batch_size": 256,
+    "epochs": 400,
+    "learning_rate": 0.05
+  },
+  "evaluation_metrics": {
+    "test_samples": 720,
+    "accuracy": 1.0,
+    "macro_f1": 1.0,
+    "weighted_f1": 1.0,
+    "per_class": {
+      "good": {
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1_score": 1.0,
+        "support": 498
+      },
+      "broken": {
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1_score": 1.0,
+        "support": 99
+      },
+      "chalky": {
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1_score": 1.0,
+        "support": 57
+      },
+      "discolored": {
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1_score": 1.0,
+        "support": 66
+      }
+    },
+    "confusion_matrix": {
+      "labels": [
+        "good",
+        "broken",
+        "chalky",
+        "discolored"
+      ],
+      "matrix": [
+        [
+          498,
+          0,
+          0,
+          0
+        ],
+        [
+          0,
+          99,
+          0,
+          0
+        ],
+        [
+          0,
+          0,
+          57,
+          0
+        ],
+        [
+          0,
+          0,
+          0,
+          66
+        ]
+      ]
+    },
+    "inference_latency_total_ms": 7.637,
+    "inference_latency_per_grain_ms": 0.0106,
+    "model_size_bytes": 0,
+    "model_size_mb": 0.0,
+    "generalization": {
+      "varieties": {
+        "status": "UNVERIFIED (insufficient real-world coverage)",
+        "values": []
+      },
+      "lighting": {
+        "status": "SIMULATED_ONLY",
+        "values": [
+          "ring_light",
+          "daylight",
+          "tube_light"
+        ]
+      },
+      "cameras": {
+        "status": "UNVERIFIED (insufficient real-world coverage)",
+        "values": []
+      },
+      "sessions": {
+        "status": "UNVERIFIED (insufficient real-world coverage)",
+        "values": []
+      }
+    },
+    "training_seconds": 1.08,
+    "training_device": "CUDA"
+  }
+}

@@ -1,0 +1,94 @@
+{
+  "test_samples": 2160,
+  "accuracy": 0.9991,
+  "macro_f1": 0.9987,
+  "weighted_f1": 0.9991,
+  "per_class": {
+    "good": {
+      "precision": 0.9986,
+      "recall": 1.0,
+      "f1_score": 0.9993,
+      "support": 1470
+    },
+    "broken": {
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1_score": 1.0,
+      "support": 315
+    },
+    "chalky": {
+      "precision": 1.0,
+      "recall": 0.9912,
+      "f1_score": 0.9956,
+      "support": 228
+    },
+    "discolored": {
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1_score": 1.0,
+      "support": 147
+    }
+  },
+  "confusion_matrix": {
+    "labels": [
+      "good",
+      "broken",
+      "chalky",
+      "discolored"
+    ],
+    "matrix": [
+      [
+        1470,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        315,
+        0,
+        0
+      ],
+      [
+        2,
+        0,
+        226,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        147
+      ]
+    ]
+  },
+  "inference_latency_total_ms": 7.219,
+  "inference_latency_per_grain_ms": 0.0033,
+  "model_size_bytes": 1125291,
+  "model_size_mb": 1.073,
+  "generalization": {
+    "varieties": {
+      "status": "UNVERIFIED (insufficient real-world coverage)",
+      "values": []
+    },
+    "lighting": {
+      "status": "SIMULATED_ONLY",
+      "values": [
+        "ring_light",
+        "daylight",
+        "tube_light"
+      ]
+    },
+    "cameras": {
+      "status": "UNVERIFIED (insufficient real-world coverage)",
+      "values": []
+    },
+    "sessions": {
+      "status": "UNVERIFIED (insufficient real-world coverage)",
+      "values": []
+    }
+  },
+  "training_seconds": 1.49,
+  "training_device": "CUDA"
+}

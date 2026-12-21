@@ -1,0 +1,94 @@
+{
+  "test_samples": 720,
+  "accuracy": 1.0,
+  "macro_f1": 1.0,
+  "weighted_f1": 1.0,
+  "per_class": {
+    "good": {
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1_score": 1.0,
+      "support": 498
+    },
+    "broken": {
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1_score": 1.0,
+      "support": 99
+    },
+    "chalky": {
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1_score": 1.0,
+      "support": 57
+    },
+    "discolored": {
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1_score": 1.0,
+      "support": 66
+    }
+  },
+  "confusion_matrix": {
+    "labels": [
+      "good",
+      "broken",
+      "chalky",
+      "discolored"
+    ],
+    "matrix": [
+      [
+        498,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        99,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        57,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        66
+      ]
+    ]
+  },
+  "inference_latency_total_ms": 7.637,
+  "inference_latency_per_grain_ms": 0.0106,
+  "model_size_bytes": 761348,
+  "model_size_mb": 0.726,
+  "generalization": {
+    "varieties": {
+      "status": "UNVERIFIED (insufficient real-world coverage)",
+      "values": []
+    },
+    "lighting": {
+      "status": "SIMULATED_ONLY",
+      "values": [
+        "ring_light",
+        "daylight",
+        "tube_light"
+      ]
+    },
+    "cameras": {
+      "status": "UNVERIFIED (insufficient real-world coverage)",
+      "values": []
+    },
+    "sessions": {
+      "status": "UNVERIFIED (insufficient real-world coverage)",
+      "values": []
+    }
+  },
+  "training_seconds": 1.08,
+  "training_device": "CUDA"
+}

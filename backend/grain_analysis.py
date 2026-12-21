@@ -62,8 +62,184 @@ OPENING_KERNEL_SIZE = (3, 3)
 # 1.0 mm² corresponds to small broken rice fragments (~1.3mm x ~1.0mm)
 # Dust specks (<0.3 mm²) and paper fibers (<0.2 mm²) are safely rejected.
 MIN_GRAIN_AREA_MM2: float = 1.0
+# Internal morphology-only scale for uncalibrated images. It must never be
+# reported as a measurement scale: uncalibrated results are pixels-only.
 DEFAULT_FALLBACK_SCALE: float = 0.12
 MIN_GRAIN_AREA: int = 80  # Backward-compatible nominal threshold (at 0.12 mm/pixel, ~1.15 mm²)
+
+# P2 scale plausibility bounds (mm/pixel). 0.002 ~= 12700 DPI, 2.0 is far
+# coarser than any grain photo; values outside almost always mean a unit
+# mistake (e.g. entering 12, 300 DPI, or cm/pixel instead of mm/pixel).
+MIN_PLAUSIBLE_SCALE_MM_PER_PIXEL: float = 0.002
+MAX_PLAUSIBLE_SCALE_MM_PER_PIXEL: float = 2.0
+MAX_SCALE_ANISOTROPY_RATIO: float = 4.0
+
+# P2 pixel-footprint correction, from synthetic known-size probes
+# (bias_probe.py): minAreaRect over pixel-centre contours plus the
+# threshold edge reads dark-tray grains ~0.8 px short in length and
+# ~0.35 px short in width; the blue-tray colour-difference mask expands
+# slightly, so it needs a smaller length correction and none for width.
+DARK_LENGTH_CORRECTION_PX: float = 0.8
+DARK_WIDTH_CORRECTION_PX: float = 0.35
+BLUE_LENGTH_CORRECTION_PX: float = 0.2
+BLUE_WIDTH_CORRECTION_PX: float = 0.0
+
+
+def validate_scale(
+    mm_per_pixel: float | tuple[float, float] | list[float],
+) -> tuple[float, float]:
+    """Validate a calibration scale and return ``(scale_x, scale_y)``.
+
+    Each component must be finite and within
+    [MIN_PLAUSIBLE_SCALE_MM_PER_PIXEL, MAX_PLAUSIBLE_SCALE_MM_PER_PIXEL]
+    mm/pixel, with an anisotropy ratio of at most
+    MAX_SCALE_ANISOTROPY_RATIO. Raises ValueError otherwise.
+    """
+    if isinstance(mm_per_pixel, bool):
+        raise ValueError("mm_per_pixel must be a number, not a boolean.")
+    if isinstance(mm_per_pixel, (tuple, list)):
+        if len(mm_per_pixel) != 2:
+            raise ValueError(
+                "mm_per_pixel tuple must have exactly 2 elements (scale_x, scale_y)."
+            )
+        raw = list(mm_per_pixel)
+    else:
+        raw = [mm_per_pixel, mm_per_pixel]
+    scales: list[float] = []
+    for value in raw:
+        if isinstance(value, bool):
+            raise ValueError("mm_per_pixel components must be numbers, not booleans.")
+        try:
+            scale = float(value)
+        except (TypeError, ValueError):
+            raise ValueError(
+                f"mm_per_pixel must be a number in mm/pixel, got {value!r}."
+            ) from None
+        if not np.isfinite(scale) or not (
+            MIN_PLAUSIBLE_SCALE_MM_PER_PIXEL
+            <= scale
+            <= MAX_PLAUSIBLE_SCALE_MM_PER_PIXEL
+        ):
+            raise ValueError(
+                f"mm_per_pixel={scale:g} is outside the plausible range "
+                f"{MIN_PLAUSIBLE_SCALE_MM_PER_PIXEL:g}.."
+                f"{MAX_PLAUSIBLE_SCALE_MM_PER_PIXEL:g} mm/pixel. Check for a "
+                "unit mistake (e.g. DPI, cm/pixel, or pixels/mm entered "
+                "instead of mm/pixel)."
+            )
+        scales.append(scale)
+    ratio = max(scales) / min(scales)
+    if ratio > MAX_SCALE_ANISOTROPY_RATIO:
+        raise ValueError(
+            f"mm_per_pixel anisotropy ratio {ratio:.2f} exceeds "
+            f"{MAX_SCALE_ANISOTROPY_RATIO:g}; horizontal and vertical scales "
+            f"{scales[0]:g} and {scales[1]:g} mm/pixel cannot both be right. "
+            "Check for a unit mistake."
+        )
+    return scales[0], scales[1]
+
+
+def reference_scale(
+    reference_length_mm: float, reference_pixels: float
+) -> tuple[float, list[str]]:
+    """Scale (mm/pixel) from a physical reference, with quality warnings.
+
+    The reference must span at least 20 px; below 100 px a +/-1 px
+    reading error alone shifts every measurement by more than ~1%, so a
+    warning is returned for the caller to surface/store.
+    """
+    try:
+        length_mm = float(reference_length_mm)
+        pixels = float(reference_pixels)
+    except (TypeError, ValueError):
+        raise ValueError(
+            "reference_length_mm and reference_pixels must be numbers."
+        ) from None
+    if not np.isfinite(length_mm) or not (0.5 <= length_mm <= 2000.0):
+        raise ValueError(
+            "reference_length_mm must be between 0.5 and 2000 mm; check for "
+            "a unit mistake (e.g. cm entered as mm)."
+        )
+    if not np.isfinite(pixels) or pixels < 20:
+        raise ValueError(
+            "reference_pixels must be at least 20 pixels; a shorter "
+            "reference cannot calibrate millimetre measurements reliably. "
+            "Use a longer reference object or move the camera closer."
+        )
+    scale = length_mm / pixels
+    validate_scale(scale)
+    warnings: list[str] = []
+    if pixels < 100:
+        warnings.append(
+            f"Reference spans only {pixels:g} px; a +/-1 px reading error "
+            f"shifts all measurements by about {100.0 / pixels:.1f}%. "
+            "Use a reference spanning 100+ px for ~1% scale accuracy."
+        )
+    return scale, warnings
+
+
+def _rect_dimensions(
+    contour: np.ndarray,
+    scale_x: float,
+    scale_y: float,
+    is_blue_tray: bool = False,
+) -> dict[str, float]:
+    """Corrected min-area-rect dimensions for one contour.
+
+    Returns length/width in mm and in pixels (along each axis), the
+    mm-per-pixel pitch along the length/width directions, and the rect
+    centre in pixel coordinates. The tray-specific pixel-footprint
+    correction is applied in pixel units along each axis, so anisotropic
+    scales are handled through the directional pitch.
+    """
+    contour_mm = contour.astype(np.float32) * np.array(
+        [scale_x, scale_y], dtype=np.float32
+    )
+    rect = cv2.minAreaRect(contour_mm)
+    (center_x_mm, center_y_mm), _, _ = rect
+    box = cv2.boxPoints(rect)
+    edge1 = box[1] - box[0]
+    edge2 = box[2] - box[1]
+    len1 = float(np.hypot(edge1[0], edge1[1]))
+    len2 = float(np.hypot(edge2[0], edge2[1]))
+    if len1 >= len2:
+        raw_length_mm, raw_width_mm = len1, len2
+        long_axis, short_axis = edge1, edge2
+    else:
+        raw_length_mm, raw_width_mm = len2, len1
+        long_axis, short_axis = edge2, edge1
+
+    def _pitch(axis: np.ndarray, axis_len_mm: float) -> float:
+        # mm travelled per 1-pixel step along this axis direction. For an
+        # isotropic scale this is the scale itself at every angle; the
+        # anisotropic form follows from mapping the mm-space unit vector
+        # back to pixel space.
+        if axis_len_mm <= 1e-7:
+            return float(min(scale_x, scale_y))
+        ux = float(axis[0] / axis_len_mm)
+        uy = float(axis[1] / axis_len_mm)
+        return float(1.0 / np.hypot(ux / scale_x, uy / scale_y))
+
+    pitch_length = _pitch(long_axis, raw_length_mm)
+    pitch_width = _pitch(short_axis, raw_width_mm)
+    if is_blue_tray:
+        corr_length_px = BLUE_LENGTH_CORRECTION_PX
+        corr_width_px = BLUE_WIDTH_CORRECTION_PX
+    else:
+        corr_length_px = DARK_LENGTH_CORRECTION_PX
+        corr_width_px = DARK_WIDTH_CORRECTION_PX
+    length_mm = raw_length_mm + corr_length_px * pitch_length
+    width_mm = raw_width_mm + corr_width_px * pitch_width
+    return {
+        "length_mm": float(length_mm),
+        "width_mm": float(width_mm),
+        "length_px": float(length_mm / pitch_length) if pitch_length > 0 else 0.0,
+        "width_px": float(width_mm / pitch_width) if pitch_width > 0 else 0.0,
+        "pitch_length_mm": float(pitch_length),
+        "pitch_width_mm": float(pitch_width),
+        "center_x": float(center_x_mm / scale_x),
+        "center_y": float(center_y_mm / scale_y),
+    }
 
 
 def calculate_min_pixel_area(
@@ -139,6 +315,7 @@ def validate_grain_contour(
     min_grain_width_mm: float = MIN_GRAIN_WIDTH_MM,
     max_lb_ratio: float = MAX_PLAUSIBLE_LB_RATIO,
     min_solidity: float = MIN_CONTOUR_SOLIDITY,
+    is_blue_tray: bool = False,
 ) -> tuple[bool, str, dict[str, Any]]:
     """
     Validate whether a contour exhibits physical dimensions and shape plausible for a rice grain.
@@ -156,74 +333,46 @@ def validate_grain_contour(
     if min_solidity is None or min_solidity < 0 or not np.isfinite(min_solidity):
         min_solidity = MIN_CONTOUR_SOLIDITY
 
+    # Uncalibrated (mm_per_pixel=None): physical gates run on the internal
+    # fallback scale so segmentation behaviour is unchanged, but no mm
+    # values are reported in the metrics.
+    is_calibrated = mm_per_pixel is not None
     if contour is None or len(contour) < 3:
-        length_mm = 0.0
+        dist_px = 0.0
         if contour is not None and len(contour) == 2:
             p1, p2 = contour[0][0], contour[1][0]
             dist_px = float(np.hypot(p1[0] - p2[0], p1[1] - p2[1]))
-            length_mm = dist_px * (float(mm_per_pixel) if isinstance(mm_per_pixel, (int, float)) and mm_per_pixel > 0 else DEFAULT_FALLBACK_SCALE)
+        length_mm = None
+        if is_calibrated:
+            sx, _ = validate_scale(mm_per_pixel)  # type: ignore[arg-type]
+            length_mm = round(dist_px * sx, 3)
         return False, "degenerate_contour", {
             "reason": "Contour has fewer than 3 vertices (collinear segment/scratch)",
-            "width_mm": 0.0,
-            "length_mm": round(length_mm, 3),
+            "width_mm": 0.0 if is_calibrated else None,
+            "length_mm": length_mm,
             "lb_ratio": 999.0,
+            "length_px": round(dist_px, 1),
             "width_px": 0.0,
             "area_px": 0.0,
-            "area_mm2": 0.0,
+            "area_mm2": 0.0 if is_calibrated else None,
             "solidity": 0.0,
         }
 
     area_px = float(cv2.contourArea(contour))
 
-    # Resolve scale (calibrated vs fallback)
-    if isinstance(mm_per_pixel, (tuple, list)) and len(mm_per_pixel) == 2:
-        try:
-            scale_x, scale_y = float(mm_per_pixel[0]), float(mm_per_pixel[1])
-            if scale_x <= 0 or scale_y <= 0 or not (np.isfinite(scale_x) and np.isfinite(scale_y)):
-                scale_x, scale_y = DEFAULT_FALLBACK_SCALE, DEFAULT_FALLBACK_SCALE
-        except (ValueError, TypeError):
-            scale_x, scale_y = DEFAULT_FALLBACK_SCALE, DEFAULT_FALLBACK_SCALE
-    elif isinstance(mm_per_pixel, (int, float)):
-        try:
-            s = float(mm_per_pixel)
-            scale_x = scale_y = s if s > 0 and np.isfinite(s) else DEFAULT_FALLBACK_SCALE
-        except (ValueError, TypeError):
-            scale_x, scale_y = DEFAULT_FALLBACK_SCALE, DEFAULT_FALLBACK_SCALE
+    if is_calibrated:
+        scale_x, scale_y = validate_scale(mm_per_pixel)  # type: ignore[arg-type]
     else:
         scale_x = scale_y = DEFAULT_FALLBACK_SCALE
 
-    # Compute rotated bounding box
-    if abs(scale_x - scale_y) < 1e-7:
-        rect = cv2.minAreaRect(contour)
-        side_a, side_b = rect[1]
-        length_mm = max(side_a, side_b) * scale_x
-        width_mm = min(side_a, side_b) * scale_x
-        pitch_in_width_dir = scale_x
-        width_px = min(side_a, side_b)
-    else:
-        contour_mm = contour.astype(np.float32) * np.array([scale_x, scale_y], dtype=np.float32)
-        rect = cv2.minAreaRect(contour_mm)
-        box = cv2.boxPoints(rect)
-        edge1 = box[1] - box[0]
-        edge2 = box[2] - box[1]
-        len1 = float(np.hypot(edge1[0], edge1[1]))
-        len2 = float(np.hypot(edge2[0], edge2[1]))
-        if len1 >= len2:
-            length_mm = len1
-            width_mm = len2
-            short_axis = edge2
-        else:
-            length_mm = len2
-            width_mm = len1
-            short_axis = edge1
-
-        if width_mm > 1e-7:
-            ux = float(short_axis[0] / width_mm)
-            uy = float(short_axis[1] / width_mm)
-            pitch_in_width_dir = float(abs(ux) * scale_x + abs(uy) * scale_y)
-        else:
-            pitch_in_width_dir = min(scale_x, scale_y)
-        width_px = width_mm / pitch_in_width_dir if pitch_in_width_dir > 0 else 0.0
+    # Corrected rotated bounding box; identical correction to
+    # _measure_grain_details so validation metrics match measurements.
+    dims = _rect_dimensions(contour, scale_x, scale_y, is_blue_tray=is_blue_tray)
+    length_mm = dims["length_mm"]
+    width_mm = dims["width_mm"]
+    pitch_in_width_dir = dims["pitch_width_mm"]
+    length_px = dims["length_px"]
+    width_px = dims["width_px"]
 
     area_mm2 = area_px * (scale_x * scale_y)
     safe_width = max(width_mm, 1e-4)
@@ -239,22 +388,25 @@ def validate_grain_contour(
     effective_pixel_area = max(area_px, area_px + 0.5 * perimeter_px + 1.0)
     effective_area_mm2 = effective_pixel_area * (scale_x * scale_y)
 
-    # In minAreaRect, distance between pixel centers is ~1 pixel narrower than discrete raster footprint
-    # along the short axis direction of the metric bounding box
-    effective_width_mm = width_mm + pitch_in_width_dir
+    # Width already carries the pixel-footprint correction; the effective
+    # width adds a further half pitch as admission margin so valid small
+    # broken fragments are retained by the minimum-width gate below.
+    effective_width_mm = width_mm + 0.5 * pitch_in_width_dir
     effective_width_px = effective_width_mm / pitch_in_width_dir if pitch_in_width_dir > 0 else 0.0
 
     metrics: dict[str, Any] = {
         "area_px": round(area_px, 1),
-        "area_mm2": round(area_mm2, 3),
-        "effective_area_mm2": round(effective_area_mm2, 3),
+        "area_mm2": round(area_mm2, 3) if is_calibrated else None,
+        "effective_area_mm2": round(effective_area_mm2, 3) if is_calibrated else None,
         "effective_pixel_area": round(effective_pixel_area, 1),
-        "length_mm": round(length_mm, 3),
-        "width_mm": round(width_mm, 3),
-        "effective_width_mm": round(effective_width_mm, 3),
+        "length_mm": round(length_mm, 3) if is_calibrated else None,
+        "width_mm": round(width_mm, 3) if is_calibrated else None,
+        "effective_width_mm": round(effective_width_mm, 3) if is_calibrated else None,
         "lb_ratio": round(lb_ratio, 3),
         "solidity": round(solidity, 3),
+        "length_px": round(length_px, 1),
         "width_px": round(width_px, 1),
+        "effective_width_px": round(effective_width_px, 1),
     }
 
     # 1. Zero or near-zero width (e.g. 1-pixel line / collinear points / scratches)
@@ -314,40 +466,225 @@ LABEL_COLORS_BGR = {
     "discolored": (180, 0, 180),
 }
 
+
+# ---------------------------------------------------------------------------
+# P3 chalkiness: one batch-relative colour model for dark and blue trays.
+#
+# The old model used two incompatible absolute-colour rules (near-clipped
+# neutral white on dark trays; almost any cream pixel on blue trays), so a
+# cream 0%-chalk grain read 100% chalk on blue and a true 42%-chalk grain
+# read 0% after a x0.92 exposure change.  Chalk is instead measured
+# relative to the batch's own cream reference (median of per-grain median
+# RGB over eroded masks).  Per-channel ratios to that reference cancel
+# exposure gain and white-balance gains: chalk is brighter than cream in
+# every channel and disproportionately brighter in blue (cream's weakest
+# channel), i.e. whiter and less yellow than the reference.  A secondary
+# neutral-whiteness rule (saturation/spread well below the reference)
+# catches dull chalk.  Constants were tuned on synthetic known-area
+# probes (tests/test_chalk_p3.py); they assume most grains in the batch
+# are normal cream, which is what makes the reference meaningful.
+CHALK_ERODE_MM: float = 0.15          # rim/shadow exclusion depth
+CHALK_OPEN_DIAMETER_MM: float = 0.20  # min chalk-region width kept
+CHALK_MIN_BLUE_RATIO: float = 1.08    # B / reference B
+CHALK_MIN_GREEN_RATIO: float = 1.00   # G / reference G
+CHALK_MIN_BLUE_RED_GAIN: float = 0.05  # (B/refB) - (R/refR): de-yellowing
+CHALK_MIN_MEDIAN_RATIO: float = 0.98
+CHALK_SATURATION_RATIO: float = 0.55
+CHALK_SPREAD_RATIO: float = 0.60
+CHALK_VALUE_RATIO: float = 0.95
+# A reference this neutral is not cream (e.g. an all-chalky batch); the
+# batch-relative model then degenerates and per-grain contrast is used.
+CHALK_REFERENCE_MIN_SATURATION: float = 10.0
+CHALK_REFERENCE_MIN_SPREAD: float = 10.0
+CHALKY_FLAG_THRESHOLD: float = 0.20
+
+TRAY_MODES = ("auto", "dark", "blue")
+
+
+def validate_tray_mode(tray_mode: str | None) -> str:
+    """Normalise/validate tray_mode; None means "auto"."""
+    if tray_mode is None:
+        return "auto"
+    mode = str(tray_mode).strip().lower()
+    if mode not in TRAY_MODES:
+        raise ValueError(
+            f"tray_mode must be one of {', '.join(TRAY_MODES)}; got {tray_mode!r}"
+        )
+    return mode
+
+
+def validate_expected_length_mm(
+    expected_length_mm: float | None,
+) -> float | None:
+    """Validate the optional whole-grain reference length for broken rule."""
+    if expected_length_mm is None:
+        return None
+    value = float(expected_length_mm)
+    if not np.isfinite(value) or not (2.0 <= value <= 15.0):
+        raise ValueError(
+            "expected_length_mm must be between 2 and 15 mm "
+            f"(whole-grain length of the variety); got {expected_length_mm!r}"
+        )
+    return value
+
+
+def _resolve_tray(
+    image_bgr: np.ndarray, tray_mode: str | None
+) -> tuple[bool, str, str]:
+    """Return (is_blue_tray, normalised_mode, source explicit|auto)."""
+    mode = validate_tray_mode(tray_mode)
+    if mode == "blue":
+        return True, mode, "explicit"
+    if mode == "dark":
+        return False, mode, "explicit"
+    b_med = float(np.median(image_bgr[:, :, 0]))
+    r_med = float(np.median(image_bgr[:, :, 2]))
+    return b_med > r_med + 35, mode, "auto"
+
+
+def _eroded_grain_mask(
+    contour: np.ndarray, box_width: int, box_height: int,
+    offset_x: int, offset_y: int, mean_scale: float,
+) -> np.ndarray:
+    """Filled contour mask eroded ~CHALK_ERODE_MM; uneroded if that empties it.
+
+    The rim of a grain carries shadow, tray bleed and threshold-edge
+    pixels that are not endosperm colour; excluding it keeps both the
+    cream reference and the chalk denominator honest.
+    """
+    mask = np.zeros((box_height, box_width), dtype=np.uint8)
+    cv2.drawContours(
+        mask, [contour - [offset_x, offset_y]], -1, 255, thickness=cv2.FILLED
+    )
+    depth_px = max(1, int(round(CHALK_ERODE_MM / mean_scale)))
+    kernel = cv2.getStructuringElement(
+        cv2.MORPH_ELLIPSE, (2 * depth_px + 1, 2 * depth_px + 1)
+    )
+    eroded = cv2.erode(mask, kernel)
+    if cv2.countNonZero(eroded) < 20:
+        return mask
+    return eroded
+
+
+def _grain_crop(
+    contour: np.ndarray, image: np.ndarray, mean_scale: float
+) -> tuple[np.ndarray, np.ndarray, tuple[int, int, int, int]]:
+    """Return (crop_rgb, eroded_mask, bbox) for one contour."""
+    x, y, box_width, box_height = cv2.boundingRect(contour)
+    crop_bgr = image[y : y + box_height, x : x + box_width]
+    mask = _eroded_grain_mask(
+        contour, box_width, box_height, x, y, mean_scale
+    )
+    return crop_bgr[:, :, ::-1], mask, (x, y, box_width, box_height)
+
+
+def _colour_reference(median_rgb: np.ndarray) -> dict:
+    """Cream reference dict from an RGB triple, with degeneracy flag."""
+    ref = np.asarray(median_rgb, dtype=np.float64)
+    ref = np.maximum(ref, 1.0)
+    spread = float(ref.max() - ref.min())
+    value = float(ref.max())
+    saturation = 255.0 * spread / value if value > 0 else 0.0
+    return {
+        "rgb": ref,
+        "spread": spread,
+        "value": value,
+        "saturation": saturation,
+        "degenerate": (
+            saturation <= CHALK_REFERENCE_MIN_SATURATION
+            and spread <= CHALK_REFERENCE_MIN_SPREAD
+        ),
+    }
+
+
+def _batch_cream_reference(median_rgbs: list[np.ndarray]) -> dict:
+    """Robust batch cream reference: median of per-grain median RGB."""
+    return _colour_reference(np.median(np.asarray(median_rgbs), axis=0))
+
+
+def _chalk_fraction(
+    crop_rgb: np.ndarray,
+    eroded_mask: np.ndarray,
+    reference: dict,
+    mean_scale: float,
+) -> float:
+    """Fraction of eroded-mask pixels that are chalk relative to reference.
+
+    Opening-by-reconstruction: a chalk component is kept whole only if
+    it survives erosion by a ~CHALK_OPEN_DIAMETER_MM kernel, so small
+    specular spots are removed without shrinking a real chalk patch
+    (plain opening would bias its area down).
+    """
+    inside = eroded_mask > 0
+    denom = int(inside.sum())
+    if denom == 0:
+        return 0.0
+    rgb = crop_rgb.astype(np.float64)
+    ratios = rgb / reference["rgb"][None, None, :]
+    r_ratio, g_ratio, b_ratio = ratios[:, :, 0], ratios[:, :, 1], ratios[:, :, 2]
+    median_ratio = np.median(ratios, axis=2)
+    spread = rgb.max(axis=2) - rgb.min(axis=2)
+    value = rgb.max(axis=2)
+    saturation = np.where(value > 0, 255.0 * spread / np.maximum(value, 1.0), 0.0)
+
+    ratio_rule = (
+        (b_ratio >= CHALK_MIN_BLUE_RATIO)
+        & (g_ratio >= CHALK_MIN_GREEN_RATIO)
+        & ((b_ratio - r_ratio) >= CHALK_MIN_BLUE_RED_GAIN)
+        & (median_ratio >= CHALK_MIN_MEDIAN_RATIO)
+    )
+    neutral_rule = (
+        (saturation <= max(8.0, CHALK_SATURATION_RATIO * reference["saturation"]))
+        & (spread <= max(8.0, CHALK_SPREAD_RATIO * reference["spread"]))
+        & (value >= CHALK_VALUE_RATIO * reference["value"])
+        & (b_ratio >= 1.02)
+    )
+    chalk = ((ratio_rule | neutral_rule) & inside).astype(np.uint8) * 255
+
+    open_px = max(1, int(round(CHALK_OPEN_DIAMETER_MM / mean_scale)))
+    kernel = cv2.getStructuringElement(
+        cv2.MORPH_ELLIPSE, (2 * open_px + 1, 2 * open_px + 1)
+    )
+    survivors = cv2.erode(chalk, kernel)
+    if cv2.countNonZero(survivors) == 0:
+        return 0.0
+    count, labels = cv2.connectedComponents(chalk, connectivity=8)
+    keep = np.zeros(count, dtype=bool)
+    keep[np.unique(labels[survivors > 0])] = True
+    keep[0] = False
+    kept = keep[labels]
+    return float(kept.sum() / denom)
+
+
 def _measure_grain_details(
     contour: np.ndarray,
     image: np.ndarray,
-    mm_per_pixel: float | tuple[float, float],
+    mm_per_pixel: float | tuple[float, float] | None,
     is_blue_tray: bool = False,
+    chalk_reference: dict | None = None,
+    chalk_basis: str | None = None,
 ) -> tuple[dict, float]:
-    """Measure one grain and return physical dimensions and mean HSV saturation for classification."""
-    if isinstance(mm_per_pixel, (tuple, list)):
-        if len(mm_per_pixel) != 2:
-            raise ValueError("mm_per_pixel tuple must have exactly 2 elements (scale_x, scale_y)")
-        scale_x = float(mm_per_pixel[0])
-        scale_y = float(mm_per_pixel[1])
-    else:
-        scale_x = float(mm_per_pixel)
-        scale_y = float(mm_per_pixel)
+    """Measure one grain; return dimensions and mean HSV saturation.
 
-    if scale_x <= 0 or scale_y <= 0 or not np.isfinite(scale_x) or not np.isfinite(scale_y):
-        raise ValueError("mm_per_pixel must be greater than zero and finite")
+    With ``mm_per_pixel=None`` the grain is uncalibrated: length/width are
+    reported as ESTIMATED millimetres at the assumed scale
+    DEFAULT_FALLBACK_SCALE (0.12 mm/px), measurement_basis=
+    "estimated_uncalibrated".  The estimate is only as good as that
+    assumption; calibrate with a reference for accurate mm.
+    """
+    is_calibrated = mm_per_pixel is not None
+    if is_calibrated:
+        scale_x, scale_y = validate_scale(mm_per_pixel)  # type: ignore[arg-type]
+    else:
+        scale_x = scale_y = DEFAULT_FALLBACK_SCALE
     if image is None or image.ndim != 3 or image.shape[2] != 3:
         raise ValueError("image must be a three-channel BGR image")
 
-    if abs(scale_x - scale_y) < 1e-7:
-        (center_x, center_y), (side_a, side_b), _ = cv2.minAreaRect(contour)
-        length_mm = max(side_a, side_b) * scale_x
-        width_mm = min(side_a, side_b) * scale_x
-    else:
-        # Anisotropic scaling: convert pixel contour vertices into metric coordinates in mm
-        # to guarantee accurate rotation-invariant minimum bounding box without aspect ratio distortion
-        contour_mm = contour.astype(np.float32) * np.array([scale_x, scale_y], dtype=np.float32)
-        (center_x_mm, center_y_mm), (side_a_mm, side_b_mm), _ = cv2.minAreaRect(contour_mm)
-        length_mm = max(side_a_mm, side_b_mm)
-        width_mm = min(side_a_mm, side_b_mm)
-        center_x = center_x_mm / scale_x
-        center_y = center_y_mm / scale_y
+    dims = _rect_dimensions(contour, scale_x, scale_y, is_blue_tray=is_blue_tray)
+    length_mm = dims["length_mm"]
+    width_mm = dims["width_mm"]
+    center_x = dims["center_x"]
+    center_y = dims["center_y"]
     x, y, box_width, box_height = cv2.boundingRect(contour)
 
     crop_bgr = image[y : y + box_height, x : x + box_width]
@@ -364,36 +701,118 @@ def _measure_grain_details(
         grain_bgr.reshape(-1, 1, 3), cv2.COLOR_BGR2HSV
     ).reshape(-1, 3)
     grain_rgb = grain_bgr[:, ::-1]
-    if is_blue_tray:
-        # In flatbed scanner light (blue optical tray), chalky regions are opaque white,
-        # reflecting light and blocking the blue background (higher red, low saturation).
-        chalk_pixels = (
-            (grain_rgb[:, 0] >= 150)
-            & (grain_hsv[:, 1] <= 55)
-            & (grain_hsv[:, 2] >= 155)
-            & (grain_rgb[:, 0] > grain_rgb[:, 2] - 25)
+    # P3 batch-relative chalk: eroded-mask denominator (rim/shadow
+    # excluded), one model for both trays.  Without a batch reference
+    # (single-grain measurement) the grain's own median is the cream
+    # reference, which measures within-grain chalk contrast only.
+    mean_scale = float(np.sqrt(scale_x * scale_y))
+    crop_rgb, eroded_mask, _ = _grain_crop(contour, image, mean_scale)
+    if chalk_reference is None:
+        own_median = np.median(
+            crop_rgb[eroded_mask > 0].astype(np.float64), axis=0
         )
+        chalk_reference = _colour_reference(own_median)
+        chalk_basis = chalk_basis or "within_grain"
+        if chalk_reference["degenerate"]:
+            # The whole grain is near-neutral white: within-grain
+            # contrast cannot see chalk, so fall back to absolute
+            # whiteness of the median itself.
+            chalk_frac = 1.0 if chalk_reference["value"] >= 230.0 else 0.0
+        else:
+            chalk_frac = _chalk_fraction(
+                crop_rgb, eroded_mask, chalk_reference, mean_scale
+            )
     else:
-        # In optical chamber and standard photos, chalky endosperm is opaque neutral white:
-        # high brightness, low color saturation, and minimal channel spread.
-        rgb_spread = grain_rgb.max(axis=1) - grain_rgb.min(axis=1)
-        chalk_pixels = (
-            (grain_hsv[:, 2] >= BRIGHT_VALUE_THRESHOLD)
-            & (grain_hsv[:, 1] <= LOW_SATURATION_THRESHOLD)
-            & (rgb_spread <= 11)
+        chalk_basis = chalk_basis or "batch_relative"
+        chalk_frac = _chalk_fraction(
+            crop_rgb, eroded_mask, chalk_reference, mean_scale
         )
     mean_rgb = grain_rgb.mean(axis=0)
     safe_width = max(width_mm, 1e-4)
     measurement = {
         "length_mm": round(float(length_mm), 3),
         "width_mm": round(float(width_mm), 3),
+        "length_px": round(float(dims["length_px"]), 2),
+        "width_px": round(float(dims["width_px"]), 2),
         "lb_ratio": round(float(length_mm / safe_width), 3),
+        "measurement_basis": "calibrated" if is_calibrated else "estimated_uncalibrated",
+        # ~half a pixel along the length axis: threshold-edge placement
+        # cannot be located more precisely than that from a binary mask.
+        # For estimated_uncalibrated grains this is only the pixel-edge
+        # component; the unknown scale error dominates and is not included.
+        "measurement_uncertainty_mm": round(
+            0.5 * float(dims["pitch_length_mm"]), 3
+        ),
+        "assumed_mm_per_pixel": (
+            None if is_calibrated else DEFAULT_FALLBACK_SCALE
+        ),
         "bbox": [int(x), int(y), int(box_width), int(box_height)],
         "center": [round(float(center_x), 2), round(float(center_y), 2)],
         "mean_rgb": [round(float(channel), 1) for channel in mean_rgb],
-        "chalk_fraction": round(float(chalk_pixels.mean()), 4),
+        "chalk_fraction": round(float(chalk_frac), 4),
+        "chalk_basis": chalk_basis,
+        "chalk_reference_degenerate": bool(chalk_reference["degenerate"]),
     }
     return measurement, float(grain_hsv[:, 1].mean())
+
+
+def _measure_batch_details(
+    contours: list[np.ndarray],
+    image: np.ndarray,
+    mm_per_pixel: float | tuple[float, float] | None,
+    is_blue_tray: bool = False,
+) -> tuple[list[tuple[dict, float, np.ndarray]], str]:
+    """Two-pass batch measurement with a batch-relative chalk reference.
+
+    Pass 1 collects each grain's eroded-mask median RGB; the cream
+    reference is the median of those medians (robust while most grains
+    are normal cream).  With fewer than 3 grains, or a degenerate
+    (near-neutral) reference such as an all-chalky batch, chalk falls
+    back to within-grain contrast and the basis says so.  Returns
+    ([(measurement, saturation, contour), ...], chalk_basis).
+    """
+    if mm_per_pixel is not None:
+        scale_x, scale_y = validate_scale(mm_per_pixel)  # type: ignore[arg-type]
+    else:
+        scale_x = scale_y = DEFAULT_FALLBACK_SCALE
+    mean_scale = float(np.sqrt(scale_x * scale_y))
+
+    medians: list[np.ndarray] = []
+    usable: list[np.ndarray] = []
+    for contour in contours:
+        try:
+            crop_rgb, eroded_mask, _ = _grain_crop(contour, image, mean_scale)
+            pixels = crop_rgb[eroded_mask > 0]
+            if pixels.size == 0:
+                continue
+            medians.append(np.median(pixels.astype(np.float64), axis=0))
+            usable.append(contour)
+        except (ValueError, cv2.error) as exc:
+            LOGGER.warning("Skipping degenerate contour during analysis: %s", exc)
+
+    reference = None
+    basis = "within_grain"
+    if len(medians) >= 3:
+        candidate = _batch_cream_reference(medians)
+        if not candidate["degenerate"]:
+            reference = candidate
+            basis = "batch_relative"
+
+    details = []
+    for contour in usable:
+        try:
+            measurement, saturation = _measure_grain_details(
+                contour,
+                image,
+                mm_per_pixel,
+                is_blue_tray=is_blue_tray,
+                chalk_reference=reference,
+                chalk_basis=basis,
+            )
+            details.append((measurement, saturation, contour))
+        except ValueError as exc:
+            LOGGER.warning("Skipping degenerate contour during analysis: %s", exc)
+    return details, basis
 
 
 def feature_vector(measurement: dict, saturation: float) -> list[float]:
@@ -411,6 +830,759 @@ def feature_vector(measurement: dict, saturation: float) -> list[float]:
     ]
 
 
+# ---------------------------------------------------------------------------
+# P1 grain splitter (prototype fix, AgriVisio @9db9896)
+#
+# Design notes
+# ------------
+# * Splitting is per connected component.  Distance-transform basins are
+#   merged back together whenever the saddle (neck) between them is at
+#   least SPLIT_SADDLE_MERGE_RATIO of the smaller basin peak, i.e. a basin
+#   pair is only kept apart when there is a genuinely narrow neck.  A
+#   single waisted grain therefore stays one grain, while two grains
+#   touching end-to-end (neck a small fraction of grain width) split.
+# * Every foreground pixel of a processed component is assigned to exactly
+#   one region (nearest seed, physical units).  No watershed boundary
+#   pixels are discarded, so turning splitting on no longer erodes every
+#   grain by ~1 px per side.
+# * All morphology / seed parameters are derived from mm_per_pixel
+#   (documented fallback DEFAULT_FALLBACK_SCALE when uncalibrated), never
+#   from image dimensions, so counts are invariant to crop/resolution
+#   when the correct scale is supplied.  The old blue-tray median-length
+#   regime switch is deleted.
+# * A region that is implausible as a single grain (area / width / length
+#   above the MAX_PLAUSIBLE_* limits below) may be split by a gated
+#   two-grain model (projection-valley for parallel / end-to-end pairs,
+#   two-line clustering for crossing pairs).  The gate requires positive
+#   evidence of two grains (a projection valley or a large two-line
+#   residual improvement), so a merely large single grain is not cut.
+# * Component accounting: every component is either retained, tallied in
+#   rejection_breakdown with a reason, or tallied as border_partial.
+#   Seedless / narrow components fall back to whole-component validation;
+#   small or invalid regions merge into their best neighbour instead of
+#   deleting pixels.
+# * Border policy (all trays, split and no-split): a component touching
+#   any image edge, or the calibration-card boundary when the card is
+#   being ignored, is a partial grain.  It is excluded from the returned
+#   contours and tallied as "border_partial" in rejection_breakdown
+#   (and border_partial_count in diagnostics) rather than being counted
+#   as a whole grain or vanishing silently.
+# ---------------------------------------------------------------------------
+
+SPLIT_SADDLE_MERGE_RATIO: float = 0.65
+SPLIT_MIN_PEAK_RADIUS_MM: float = 0.25
+SPLIT_SEED_SPACING_MM: float = 0.90
+CLOSING_DIAMETER_MM: float = 0.36
+BLUR_DIAMETER_MM: float = 0.48
+# Tray-glare deletion now needs strong evidence.  The old B-R > 3 rule
+# deleted shaded grain parts under blue-ish (daylight) lighting and lost
+# ~35-40% of grains; genuine blue tray reflection is far bluer than this.
+GLARE_MIN_BLUE_EXCESS: int = 70
+GLARE_MAX_RED: int = 150
+# Upper plausibility limits for one rice grain, used only to decide
+# whether a region may be attempted as a two-grain cluster.  Generous:
+# extra-long basmati ~8.4x1.8 mm (area ~11.9 mm2), round japonica
+# ~5x3 mm (area ~11.8 mm2) both stay below every limit.
+MAX_PLAUSIBLE_GRAIN_AREA_MM2: float = 12.8
+MAX_PLAUSIBLE_GRAIN_WIDTH_MM: float = 3.1
+MAX_PLAUSIBLE_GRAIN_LENGTH_MM: float = 10.0
+MODEL_SPLIT_MAX_VALLEY_RATIO: float = 0.86
+MODEL_SPLIT_MIN_PEAK_SEPARATION_MM: float = 1.0
+# Large touching clusters (dense samples) cannot be separated grain by
+# grain with neck/model tests; above this area, seed-grouped assignment
+# with a physical seed spacing is used instead.
+CLUSTER_MIN_AREA_MM2: float = 30.0
+CLUSTER_SEED_SPACING_MM: float = 2.1
+CLUSTER_MIN_PEAK_RADIUS_MM: float = 0.35
+
+
+def _resolve_scale(
+    mm_per_pixel: float | tuple[float, float] | None,
+) -> tuple[float, float, float, bool]:
+    """Return (scale_x, scale_y, mean_scale, is_calibrated)."""
+    if isinstance(mm_per_pixel, (tuple, list)) and len(mm_per_pixel) == 2:
+        try:
+            sx, sy = float(mm_per_pixel[0]), float(mm_per_pixel[1])
+            if sx > 0 and sy > 0 and np.isfinite(sx) and np.isfinite(sy):
+                return sx, sy, float(np.sqrt(sx * sy)), True
+        except (TypeError, ValueError):
+            pass
+    elif isinstance(mm_per_pixel, (int, float)):
+        try:
+            s = float(mm_per_pixel)
+            if s > 0 and np.isfinite(s):
+                return s, s, s, True
+        except (TypeError, ValueError):
+            pass
+    s = DEFAULT_FALLBACK_SCALE
+    return s, s, s, False
+
+
+def _kernel_size(diameter_mm: float, scale: float) -> int:
+    """Odd kernel size in px for a physical diameter (1 = no-op)."""
+    n = int(round(diameter_mm / scale))
+    if n % 2 == 0:
+        n -= 1
+    return max(1, n)
+
+
+def _fill_holes(mask: np.ndarray, max_hole_area_px: int) -> np.ndarray:
+    """Fill small background holes fully enclosed by foreground.
+
+    Size-limited: enclosed voids *between* grains in a dense sample are
+    background, not grain interior, and must not be filled.
+    """
+    inverse = (mask == 0).astype(np.uint8)
+    count, labels = cv2.connectedComponents(inverse, connectivity=4)
+    if count <= 1:
+        return mask
+    border_labels = set(
+        np.unique(
+            np.concatenate(
+                [labels[0, :], labels[-1, :], labels[:, 0], labels[:, -1]]
+            )
+        ).tolist()
+    )
+    hole_labels = [
+        i for i in range(1, count)
+        if i not in border_labels
+        and int(np.count_nonzero(labels == i)) <= max_hole_area_px
+    ]
+    holes = np.isin(labels, hole_labels)
+    if not holes.any():
+        return mask
+    filled = mask.copy()
+    filled[holes] = 255
+    return filled
+
+
+def _prepare_foreground(mask: np.ndarray, scale_x: float, scale_y: float) -> np.ndarray:
+    """Physical-size closing + hole fill.  No opening: opening eroded
+    grain tips/waists and the opened mask was then measured."""
+    kx = _kernel_size(CLOSING_DIAMETER_MM, scale_x)
+    ky = _kernel_size(CLOSING_DIAMETER_MM, scale_y)
+    if kx > 1 or ky > 1:
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kx, ky))
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+    return _fill_holes(mask, max(1, int(round(1.5 / (scale_x * scale_y)))))
+
+
+def _region_contour(region_mask: np.ndarray, offset: tuple[int, int] = (0, 0)):
+    found, _ = cv2.findContours(
+        region_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE, offset=offset
+    )
+    if not found:
+        return None
+    return max(found, key=cv2.contourArea)
+
+
+def _region_metrics(region_mask: np.ndarray, scale_x: float, scale_y: float) -> dict:
+    """Area / length / width / solidity of one region mask, in mm."""
+    area_px = int(cv2.countNonZero(region_mask))
+    contour = _region_contour(region_mask)
+    if contour is None or len(contour) < 3:
+        return {"area_mm2": area_px * scale_x * scale_y, "length_mm": 0.0,
+                "width_mm": 0.0, "solidity": 0.0, "area_px": area_px}
+    contour_mm = contour.astype(np.float32) * np.array(
+        [scale_x, scale_y], dtype=np.float32
+    )
+    (_, _), (side_a, side_b), _ = cv2.minAreaRect(contour_mm)
+    hull_area = float(cv2.contourArea(cv2.convexHull(contour)))
+    solidity = float(cv2.contourArea(contour) / hull_area) if hull_area > 0 else 0.0
+    return {
+        "area_mm2": area_px * scale_x * scale_y,
+        "length_mm": float(max(side_a, side_b)),
+        "width_mm": float(min(side_a, side_b)),
+        "solidity": solidity,
+        "area_px": area_px,
+    }
+
+
+def _is_implausible_single(metrics: dict) -> bool:
+    return (
+        metrics["area_mm2"] > MAX_PLAUSIBLE_GRAIN_AREA_MM2
+        or metrics["width_mm"] > MAX_PLAUSIBLE_GRAIN_WIDTH_MM
+        or metrics["length_mm"] > MAX_PLAUSIBLE_GRAIN_LENGTH_MM
+    )
+
+
+def _assign_to_seeds(
+    seed_labels: np.ndarray, foreground: np.ndarray,
+    scale_x: float, scale_y: float,
+) -> np.ndarray:
+    """Assign every foreground pixel to its nearest seed (physical units).
+
+    Full assignment is what removes the old watershed erosion: boundary
+    pixels belong to a region instead of being discarded.
+    """
+    _, indices = scipy.ndimage.distance_transform_edt(
+        seed_labels == 0, sampling=(scale_y, scale_x), return_indices=True
+    )
+    nearest = seed_labels[indices[0], indices[1]]
+    return np.where(foreground > 0, nearest, 0).astype(np.int32)
+
+
+def _basin_regions(
+    comp_mask: np.ndarray, scale_x: float, scale_y: float,
+    merge_ratio: float = SPLIT_SADDLE_MERGE_RATIO,
+) -> np.ndarray:
+    """Distance-transform basins merged by the saddle/neck prominence test.
+
+    Returns an int32 label image (0 = background, 1..n = regions) that
+    covers every foreground pixel of the component.
+    """
+    # Pad so a tight component crop does not inflate distances at its
+    # edges (foreground touching the array border has background beyond).
+    comp_mask = np.pad(comp_mask, 2)
+    mean_scale = float(np.sqrt(scale_x * scale_y))
+    distance_mm = cv2.distanceTransform(comp_mask, cv2.DIST_L2, 5) * mean_scale
+    sigma_px = 0.04 / mean_scale
+    if sigma_px >= 0.3:
+        distance_mm = cv2.GaussianBlur(distance_mm, (0, 0), sigma_px)
+
+    spacing = _kernel_size(SPLIT_SEED_SPACING_MM, mean_scale)
+    if spacing > 1:
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (spacing, spacing))
+        dilated = cv2.dilate(distance_mm, kernel)
+    else:
+        dilated = distance_mm
+    maxima = (
+        (distance_mm >= dilated - 1e-6)
+        & (distance_mm >= SPLIT_MIN_PEAK_RADIUS_MM)
+        & (comp_mask > 0)
+    ).astype(np.uint8)
+    seed_count, seed_labels = cv2.connectedComponents(maxima, connectivity=8)
+    seed_count -= 1
+    if seed_count <= 1:
+        # No seed (narrow component) or a single peak: whole component is
+        # one region.  Nothing vanishes.
+        return (comp_mask[2:-2, 2:-2] > 0).astype(np.int32)
+
+    peaks = np.zeros(seed_count + 1, dtype=np.float64)
+    np.maximum.at(peaks, seed_labels.ravel(), distance_mm.ravel())
+
+    labels = _assign_to_seeds(seed_labels, comp_mask, scale_x, scale_y)
+
+    # Saddle height between each pair of adjacent basins: the highest
+    # point on their shared boundary (min of the two sides' distances).
+    saddle = np.zeros((seed_count + 1, seed_count + 1), dtype=np.float64)
+    for a, b, da, db in (
+        (labels[:, :-1], labels[:, 1:], distance_mm[:, :-1], distance_mm[:, 1:]),
+        (labels[:-1, :], labels[1:, :], distance_mm[:-1, :], distance_mm[1:, :]),
+    ):
+        boundary = (a > 0) & (b > 0) & (a != b)
+        if not boundary.any():
+            continue
+        lo = np.minimum(a, b)[boundary]
+        hi = np.maximum(a, b)[boundary]
+        height = np.minimum(da, db)[boundary]
+        np.maximum.at(saddle, (lo, hi), height)
+
+    # Merge basins in decreasing saddle order (persistent-homology style):
+    # a pair stays split only if its best saddle is a narrow neck
+    # relative to the smaller peak.
+    parent = list(range(seed_count + 1))
+
+    def find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    comp_peak = {i: float(peaks[i]) for i in range(1, seed_count + 1)}
+    edges = [
+        (float(saddle[i, j]), i, j)
+        for i in range(1, seed_count + 1)
+        for j in range(i + 1, seed_count + 1)
+        if saddle[i, j] > 0
+    ]
+    for height, i, j in sorted(edges, reverse=True):
+        ri, rj = find(i), find(j)
+        if ri == rj:
+            continue
+        if height >= merge_ratio * min(comp_peak[ri], comp_peak[rj]):
+            parent[rj] = ri
+            comp_peak[ri] = max(comp_peak[ri], comp_peak[rj])
+
+    roots = {}
+    lut = np.zeros(seed_count + 1, dtype=np.int32)
+    for i in range(1, seed_count + 1):
+        root = find(i)
+        if root not in roots:
+            roots[root] = len(roots) + 1
+        lut[i] = roots[root]
+    return lut[labels][2:-2, 2:-2]
+
+
+def _coords_mm(mask: np.ndarray, scale_x: float, scale_y: float) -> np.ndarray:
+    ys, xs = np.nonzero(mask)
+    return np.column_stack([xs * scale_x, ys * scale_y]).astype(np.float64)
+
+
+def _pca_axes(points: np.ndarray):
+    centroid = points.mean(axis=0)
+    centered = points - centroid
+    cov = centered.T @ centered / max(len(points), 1)
+    values, vectors = np.linalg.eigh(cov)
+    order = np.argsort(values)[::-1]
+    return centroid, values[order], vectors[:, order]
+
+
+def _projection_candidate(
+    mask: np.ndarray, scale_x: float, scale_y: float, axis: int
+) -> np.ndarray | None:
+    """Split along a PCA axis at a genuine projection valley, else None.
+
+    Parallel pairs valley on the minor axis, end-to-end pairs on the
+    major axis.  A single ellipse's projection is unimodal, so the
+    valley-depth gate rejects it.
+    """
+    points = _coords_mm(mask, scale_x, scale_y)
+    if len(points) < 20:
+        return None
+    centroid, _, axes = _pca_axes(points)
+    proj = (points - centroid) @ axes[:, axis]
+    bin_mm = max(0.10, float(np.sqrt(scale_x * scale_y)))
+    lo, hi = float(proj.min()), float(proj.max())
+    bins = max(8, int(np.ceil((hi - lo) / bin_mm)) + 1)
+    counts, edges = np.histogram(proj, bins=bins, range=(lo, lo + bins * bin_mm))
+    smooth = np.convolve(counts.astype(np.float64), [1, 3, 4, 3, 1], mode="same")
+    centers = (edges[:-1] + edges[1:]) / 2
+    peak1 = int(np.argmax(smooth))
+    far = np.abs(centers - centers[peak1]) >= MODEL_SPLIT_MIN_PEAK_SEPARATION_MM
+    if not far.any():
+        return None
+    peak2 = int(np.argmax(np.where(far, smooth, -1)))
+    if smooth[peak2] < 0.35 * smooth[peak1]:
+        return None
+    a, b = sorted((peak1, peak2))
+    valley = a + int(np.argmin(smooth[a:b + 1]))
+    if smooth[valley] > MODEL_SPLIT_MAX_VALLEY_RATIO * min(smooth[peak1], smooth[peak2]):
+        return None
+    labels = np.zeros(mask.shape, dtype=np.int32)
+    ys, xs = np.nonzero(mask)
+    labels[ys, xs] = np.where(proj <= centers[valley], 1, 2)
+    return labels
+
+
+def _two_line_candidate(
+    mask: np.ndarray, scale_x: float, scale_y: float
+) -> np.ndarray | None:
+    """Split a crossing pair by two-line clustering, else None.
+
+    Accepted only when two lines explain the pixels far better than one
+    line and both clusters are elongated and balanced.
+    """
+    points = _coords_mm(mask, scale_x, scale_y)
+    if len(points) < 40:
+        return None
+    centroid, values, _ = _pca_axes(points)
+    centered = points - centroid
+    stride = max(1, len(points) // 1500)
+    sample = centered[::stride]
+    one_line_rms = float(np.sqrt(max(values[1], 0.0)))
+
+    best = None
+    for theta_deg in range(0, 180, 6):
+        theta = np.deg2rad(theta_deg)
+        n1 = np.array([-np.sin(theta), np.cos(theta)])
+        d1 = np.abs(sample @ n1)
+        for delta_deg in range(24, 157, 6):
+            phi = theta + np.deg2rad(delta_deg)
+            n2 = np.array([-np.sin(phi), np.cos(phi)])
+            d2 = np.abs(sample @ n2)
+            assign = d1 <= d2
+            frac = float(assign.mean())
+            if frac < 0.25 or frac > 0.75:
+                continue
+            score = float(np.mean(np.minimum(d1, d2) ** 2))
+            if best is None or score < best[0]:
+                best = (score, theta, phi)
+    if best is None:
+        return None
+    _, theta, phi = best
+    directions = [np.array([np.cos(theta), np.sin(theta)]),
+                  np.array([np.cos(phi), np.sin(phi)])]
+    centers = [centroid.copy(), centroid.copy()]
+    assign = np.zeros(len(points), dtype=np.int32)
+    for _ in range(6):
+        dists = []
+        for center, direction in zip(centers, directions):
+            rel = points - center
+            along = rel @ direction
+            perp = rel - np.outer(along, direction)
+            dists.append(np.linalg.norm(perp, axis=1))
+        new_assign = (dists[1] < dists[0]).astype(np.int32)
+        if np.array_equal(new_assign, assign) and _ > 0:
+            assign = new_assign
+            break
+        assign = new_assign
+        for k in (0, 1):
+            cluster = points[assign == k]
+            if len(cluster) < 20:
+                return None
+            centers[k], _, axes = _pca_axes(cluster)
+            directions[k] = axes[:, 0]
+    frac = float((assign == 0).mean())
+    if frac < 0.28 or frac > 0.72:
+        return None
+    cos_angle = abs(float(directions[0] @ directions[1]))
+    if cos_angle > np.cos(np.deg2rad(25)):
+        return None
+    dists = []
+    for center, direction in zip(centers, directions):
+        rel = points - center
+        along = rel @ direction
+        dists.append(np.linalg.norm(rel - np.outer(along, direction), axis=1))
+    chosen = np.where(assign == 0, dists[0], dists[1])
+    two_line_rms = float(np.sqrt(np.mean(chosen ** 2)))
+    if two_line_rms > 0.50 or two_line_rms > 0.65 * one_line_rms:
+        return None
+    labels = np.zeros(mask.shape, dtype=np.int32)
+    ys, xs = np.nonzero(mask)
+    labels[ys, xs] = assign + 1
+    return labels
+
+
+def _candidate_score(
+    labels: np.ndarray, scale_x: float, scale_y: float, min_area_mm2: float
+) -> float | None:
+    """Penalty score for a two-region split, or None if implausible."""
+    total = int(cv2.countNonZero((labels > 0).astype(np.uint8)))
+    score = 0.0
+    areas = []
+    for label in (1, 2):
+        region = (labels == label).astype(np.uint8) * 255
+        metrics = _region_metrics(region, scale_x, scale_y)
+        areas.append(metrics["area_px"])
+        if metrics["area_mm2"] < min_area_mm2:
+            return None
+        if metrics["area_px"] < 0.28 * total:
+            return None
+        if metrics["length_mm"] > MAX_PLAUSIBLE_GRAIN_LENGTH_MM + 0.5:
+            return None
+        if metrics["width_mm"] > MAX_PLAUSIBLE_GRAIN_WIDTH_MM + 0.5:
+            return None
+        if metrics["solidity"] < 0.60:
+            return None
+        if metrics["width_mm"] > 0 and metrics["length_mm"] / metrics["width_mm"] > 6.5:
+            return None
+        score += max(0.0, metrics["area_mm2"] - MAX_PLAUSIBLE_GRAIN_AREA_MM2)
+        score += max(0.0, metrics["width_mm"] - MAX_PLAUSIBLE_GRAIN_WIDTH_MM) * 2
+        if metrics["width_mm"] > 0:
+            lb_ratio = metrics["length_mm"] / metrics["width_mm"]
+            score += 0.5 * abs(float(np.log(max(lb_ratio, 0.1) / 3.0)))
+        score += 0.25 * abs(metrics["width_mm"] - 1.9)
+    score += abs(areas[0] - areas[1]) / max(total, 1)
+    return score
+
+
+def _try_model_split(
+    mask: np.ndarray, scale_x: float, scale_y: float, min_area_mm2: float
+) -> np.ndarray | None:
+    """Gated two-grain split for a region implausible as a single grain."""
+    if not _is_implausible_single(_region_metrics(mask, scale_x, scale_y)):
+        return None
+    candidates = []
+    for axis in (1, 0):  # minor axis (parallel), then major (end-to-end)
+        labels = _projection_candidate(mask, scale_x, scale_y, axis)
+        if labels is not None:
+            score = _candidate_score(labels, scale_x, scale_y, min_area_mm2)
+            if score is not None:
+                candidates.append((score, labels))
+    labels = _two_line_candidate(mask, scale_x, scale_y)
+    if labels is not None:
+        score = _candidate_score(labels, scale_x, scale_y, min_area_mm2)
+        if score is not None:
+            candidates.append((score, labels))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0])
+    # Children must actually look like grains, not merely be two halves
+    # of an odd-shaped single region (e.g. a shadow band across a grain).
+    # A still-implausible child will be split recursively, so it is
+    # allowed a higher penalty (e.g. three parallel grains split 1 + 2).
+    best_labels = candidates[0][1]
+    child_implausible = any(
+        _is_implausible_single(
+            _region_metrics(
+                (best_labels == label).astype(np.uint8) * 255, scale_x, scale_y
+            )
+        )
+        for label in (1, 2)
+    )
+    if candidates[0][0] > (4.0 if child_implausible else 0.80):
+        return None
+    return best_labels
+
+
+def _cluster_regions(
+    mask: np.ndarray, scale_x: float, scale_y: float
+) -> np.ndarray:
+    """Seed-grouped assignment for large dense touching clusters.
+
+    Distance peaks are grouped within CLUSTER_SEED_SPACING_MM (physical
+    units, so resolution-invariant), one seed per group, and every
+    foreground pixel is assigned to its nearest seed.
+    """
+    mean_scale = float(np.sqrt(scale_x * scale_y))
+    padded = np.pad(mask, 2)
+    distance_mm = cv2.distanceTransform(padded, cv2.DIST_L2, 5) * mean_scale
+    sigma_px = 0.04 / mean_scale
+    if sigma_px >= 0.3:
+        distance_mm = cv2.GaussianBlur(distance_mm, (0, 0), sigma_px)
+    spacing = _kernel_size(CLUSTER_SEED_SPACING_MM, mean_scale)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (spacing, spacing))
+    maxima = (
+        (distance_mm >= cv2.dilate(distance_mm, kernel) - 1e-6)
+        & (distance_mm >= CLUSTER_MIN_PEAK_RADIUS_MM)
+        & (padded > 0)
+    ).astype(np.uint8)
+    grouped = cv2.dilate(maxima, kernel)
+    group_count, group_labels = cv2.connectedComponents(grouped, connectivity=8)
+    if group_count <= 2:
+        return (mask > 0).astype(np.int32)
+    seeds = np.zeros_like(group_labels)
+    ys, xs = np.nonzero(maxima)
+    best: dict[int, tuple[float, int, int]] = {}
+    for yy, xx in zip(ys.tolist(), xs.tolist()):
+        group = int(group_labels[yy, xx])
+        if group and (group not in best or distance_mm[yy, xx] > best[group][0]):
+            best[group] = (float(distance_mm[yy, xx]), yy, xx)
+    for group, (_, yy, xx) in best.items():
+        seeds[yy, xx] = group
+    seeds = _compact_labels(seeds)
+    labels = _assign_to_seeds(seeds, padded, scale_x, scale_y)
+    return labels[2:-2, 2:-2]
+
+
+def _strip_split(
+    mask: np.ndarray, scale_x: float, scale_y: float, count: int, axis: int
+) -> np.ndarray:
+    """Split a region into `count` equal-area strips along a PCA axis.
+
+    Last-resort fallback for stacked parallel grains, whose union is a
+    single fat rectangle with no neck, valley or second distance peak:
+    only its implausible width/area reveals the grain count.
+    """
+    points = _coords_mm(mask, scale_x, scale_y)
+    centroid, _, axes = _pca_axes(points)
+    proj = (points - centroid) @ axes[:, axis]
+    thresholds = np.quantile(proj, [i / count for i in range(1, count)])
+    labels = np.zeros(mask.shape, dtype=np.int32)
+    ys, xs = np.nonzero(mask)
+    labels[ys, xs] = np.searchsorted(thresholds, proj) + 1
+    return labels
+
+
+def _split_mask_recursive(
+    mask: np.ndarray, scale_x: float, scale_y: float,
+    min_area_mm2: float, depth: int = 0,
+) -> np.ndarray:
+    """Split one component mask into grain regions.
+
+    Implausible-as-single regions try the gated two-grain model first
+    (parallel/crossing pairs have no narrow neck for basins to find).
+    A plausible single grain is basin-split only on very narrow-neck
+    evidence (merge ratio 0.45), so e.g. the two arms of a crossing
+    grain separated by the model are not re-split; an implausible
+    region where the model fails uses the standard 0.65 ratio.
+    """
+    metrics = _region_metrics(mask, scale_x, scale_y)
+    implausible = _is_implausible_single(metrics)
+    if metrics["area_mm2"] > CLUSTER_MIN_AREA_MM2 and depth < 6:
+        labels = _cluster_regions(mask, scale_x, scale_y)
+        if int(labels.max()) > 1:
+            out = np.zeros_like(labels)
+            next_label = 1
+            for label in range(1, int(labels.max()) + 1):
+                region = (labels == label).astype(np.uint8) * 255
+                if cv2.countNonZero(region) == 0:
+                    continue
+                if _is_implausible_single(_region_metrics(region, scale_x, scale_y)):
+                    sub_labels = _split_mask_recursive(
+                        region, scale_x, scale_y, min_area_mm2, depth + 1
+                    )
+                    for sub_label in range(1, int(sub_labels.max()) + 1):
+                        out[sub_labels == sub_label] = next_label
+                        next_label += 1
+                else:
+                    out[labels == label] = next_label
+                    next_label += 1
+            return out
+    if implausible and depth < 3:
+        model = _try_model_split(mask, scale_x, scale_y, min_area_mm2)
+        if model is not None:
+            out = np.zeros(mask.shape, dtype=np.int32)
+            next_label = 1
+            for sub in (1, 2):
+                child = (model == sub).astype(np.uint8) * 255
+                if not _is_implausible_single(
+                    _region_metrics(child, scale_x, scale_y)
+                ):
+                    # Plausible model child is terminal: the assignment
+                    # boundary pinches it at the crossing/overlap point,
+                    # and basin-splitting that pinch would re-split one
+                    # grain into its two arms.
+                    out[model == sub] = next_label
+                    next_label += 1
+                    continue
+                child_labels = _split_mask_recursive(
+                    child, scale_x, scale_y, min_area_mm2, depth + 1
+                )
+                for child_label in range(1, int(child_labels.max()) + 1):
+                    out[child_labels == child_label] = next_label
+                    next_label += 1
+            return out
+    merge_ratio = SPLIT_SADDLE_MERGE_RATIO if implausible else 0.45
+    labels = _basin_regions(mask, scale_x, scale_y, merge_ratio=merge_ratio)
+    if (
+        implausible and int(labels.max()) == 1 and depth < 6
+        and metrics["area_mm2"] > 18.0
+    ):
+        count = int(round(metrics["area_mm2"] / 8.5))
+        if count >= 2:
+            axis = (
+                1 if metrics["width_mm"] / MAX_PLAUSIBLE_GRAIN_WIDTH_MM
+                >= metrics["length_mm"] / MAX_PLAUSIBLE_GRAIN_LENGTH_MM else 0
+            )
+            labels = _strip_split(mask, scale_x, scale_y, count, axis)
+    if depth >= 3:
+        return labels
+    out = np.zeros_like(labels)
+    next_label = 1
+    for label in range(1, int(labels.max()) + 1):
+        region = (labels == label).astype(np.uint8) * 255
+        if cv2.countNonZero(region) == 0:
+            continue
+        if _is_implausible_single(_region_metrics(region, scale_x, scale_y)):
+            sub_labels = _split_mask_recursive(
+                region, scale_x, scale_y, min_area_mm2, depth + 1
+            )
+            for sub_label in range(1, int(sub_labels.max()) + 1):
+                out[sub_labels == sub_label] = next_label
+                next_label += 1
+        else:
+            out[labels == label] = next_label
+            next_label += 1
+    return out
+
+def _relabel_connected(labels: np.ndarray) -> np.ndarray:
+    """Split each label into its connected components (fragments kept)."""
+    if int(labels.max()) == 0:
+        return labels
+    structure = np.ones((3, 3), dtype=int)
+    comp, comp_count = scipy.ndimage.label(labels > 0, structure=structure)
+    # A connected foreground component may span several region labels;
+    # the pair (region, component) identifies each connected fragment.
+    key = labels.astype(np.int64) * (comp_count + 1) + comp
+    key[labels == 0] = 0
+    _, inverse = np.unique(key, return_inverse=True)
+    return inverse.reshape(labels.shape).astype(np.int32)
+
+
+def _neighbour_borders(labels: np.ndarray, label: int) -> dict[int, int]:
+    """Shared-border pixel counts between `label` and neighbouring labels."""
+    borders: dict[int, int] = {}
+    for a, b in ((labels[:, :-1], labels[:, 1:]), (labels[:-1, :], labels[1:, :])):
+        for x, y in ((a, b), (b, a)):
+            mask = (x == label) & (y > 0) & (y != label)
+            if mask.any():
+                values, counts = np.unique(y[mask], return_counts=True)
+                for value, count in zip(values.tolist(), counts.tolist()):
+                    borders[int(value)] = borders.get(int(value), 0) + int(count)
+    return borders
+
+
+def _all_borders(labels: np.ndarray) -> dict[tuple[int, int], int]:
+    """Shared-border counts for every adjacent label pair."""
+    borders: dict[tuple[int, int], int] = {}
+    max_label = int(labels.max())
+    for a, b in ((labels[:, :-1], labels[:, 1:]), (labels[:-1, :], labels[1:, :])):
+        mask = (a > 0) & (b > 0) & (a != b)
+        if not mask.any():
+            continue
+        lo = np.minimum(a, b)[mask].astype(np.int64)
+        hi = np.maximum(a, b)[mask].astype(np.int64)
+        keys, counts = np.unique(lo * (max_label + 1) + hi, return_counts=True)
+        for key, count in zip(keys.tolist(), counts.tolist()):
+            pair = (key // (max_label + 1), key % (max_label + 1))
+            borders[pair] = borders.get(pair, 0) + int(count)
+    return borders
+
+
+def _compact_labels(labels: np.ndarray) -> np.ndarray:
+    uniq = np.unique(labels)
+    lut = np.zeros(int(labels.max()) + 1, dtype=np.int32)
+    for new_label, old_label in enumerate(uniq[uniq > 0], 1):
+        lut[old_label] = new_label
+    return lut[labels]
+
+
+def _merge_region_into(labels: np.ndarray, source: int, target: int) -> np.ndarray:
+    labels = labels.copy()
+    labels[labels == source] = target
+    return _compact_labels(labels)
+
+
+def _merge_small_regions(
+    labels: np.ndarray, min_area_pixels: int
+) -> tuple[np.ndarray, int]:
+    """Merge sub-minimum regions into their longest-border neighbour.
+
+    Pixels are reassigned, never deleted.  A lone small region is kept
+    so validation can tally it with a reason.
+    """
+    merges = 0
+    while int(labels.max()) > 1:
+        areas = np.bincount(labels.ravel(), minlength=int(labels.max()) + 1)
+        small = [i for i in range(1, len(areas)) if areas[i] < min_area_pixels]
+        if not small:
+            break
+        borders = _all_borders(labels)
+        # Merge every small region that has a non-small neighbour in one
+        # pass; fall back to the smallest region otherwise.
+        mapping: dict[int, int] = {}
+        for source in small:
+            neighbours = {}
+            for (a, b), count in borders.items():
+                if a == source:
+                    neighbours[b] = count
+                elif b == source:
+                    neighbours[a] = count
+            big = {k: v for k, v in neighbours.items() if k not in small}
+            if big:
+                mapping[source] = max(big, key=lambda k: big[k])
+        if not mapping:
+            source = min(small, key=lambda i: areas[i])
+            neighbours = {}
+            for (a, b), count in borders.items():
+                if a == source:
+                    neighbours[b] = count
+                elif b == source:
+                    neighbours[a] = count
+            if neighbours:
+                target = max(neighbours, key=lambda k: neighbours[k])
+            else:
+                ys, xs = np.nonzero(labels == source)
+                center = np.array([xs.mean(), ys.mean()])
+                target, best = None, None
+                for label in range(1, len(areas)):
+                    if label == source:
+                        continue
+                    ys, xs = np.nonzero(labels == label)
+                    dist = float(np.hypot(xs.mean() - center[0], ys.mean() - center[1]))
+                    if best is None or dist < best:
+                        target, best = label, dist
+            mapping = {source: target}
+        lut = np.arange(int(labels.max()) + 1, dtype=np.int32)
+        for source, target in mapping.items():
+            lut[source] = target
+        labels = _compact_labels(lut[labels])
+        merges += len(mapping)
+    return labels, merges
+
+
 def _split_touching_grains(
     image_bgr: np.ndarray,
     foreground: np.ndarray,
@@ -418,83 +1590,40 @@ def _split_touching_grains(
     min_distance: float = 3.0,
     min_area: int | None = None,
     return_rejections: bool = False,
+    mm_per_pixel: float | tuple[float, float] | None = None,
 ) -> list[np.ndarray] | tuple[list[np.ndarray], int]:
-    """Split touching foreground grains using smoothed distance-transform watershed."""
-    height, width = foreground.shape
-    raw_distance = cv2.distanceTransform(foreground, cv2.DIST_L2, 5)
-    # Smooth distance field to prevent minor boundary bumps on a single grain from spawning multiple seeds
-    distance = cv2.GaussianBlur(raw_distance, (5, 5), 0)
-    if seed_spacing is None:
-        # Estimate typical grain half-width from positive distance ridge so side-by-side grains split cleanly
-        # while smoothed distance ridges avoid over-splitting a single grain.
-        pos_dist = distance[foreground > 0]
-        typical_half_w = float(np.percentile(pos_dist, 75)) if pos_dist.size > 0 else 6.0
-        seed_spacing = max(9, min(19, int(round(typical_half_w * 1.45))))
-        min_distance = max(min_distance, typical_half_w * 0.40)
+    """Split touching foreground grains (P1 basin-merge splitter).
+
+    Kept for backward compatibility.  `seed_spacing` / `min_distance`
+    are deprecated pixel parameters and are ignored: parameters now
+    derive from `mm_per_pixel` (fallback DEFAULT_FALLBACK_SCALE).
+    Returns contours covering every foreground pixel of every component
+    large enough to keep; the optional second value counts small regions
+    merged into neighbours (pixels reassigned, not dropped).
+    """
+    scale_x, scale_y, _, _ = _resolve_scale(mm_per_pixel)
     if min_area is None:
         min_area = MIN_GRAIN_AREA
-    seed_kernel = cv2.getStructuringElement(
-        cv2.MORPH_ELLIPSE, (seed_spacing, seed_spacing)
+    min_area_mm2 = min_area * scale_x * scale_y
+    contours: list[np.ndarray] = []
+    merged_small = 0
+    count, comp_labels, stats, _ = cv2.connectedComponentsWithStats(
+        (foreground > 0).astype(np.uint8), connectivity=8
     )
-    local_maxima = (
-        (distance >= cv2.dilate(distance, seed_kernel) - 1e-4)
-        & (distance >= min_distance)
-        & (foreground > 0)
-    ).astype(np.uint8)
-    grouped_maxima = cv2.dilate(local_maxima, seed_kernel)
-    group_count, group_labels = cv2.connectedComponents(grouped_maxima, 8)
-
-    maxima_y, maxima_x = np.nonzero(local_maxima)
-    if len(maxima_x) == 0:
-        return ([], 0) if return_rejections else []
-
-    best_peaks = {}
-    for y, x in zip(maxima_y, maxima_x):
-        gid = group_labels[y, x]
-        if gid > 0:
-            d = distance[y, x]
-            if gid not in best_peaks or d > best_peaks[gid][0]:
-                best_peaks[gid] = (d, y, x)
-
-    markers = np.ones((height, width), dtype=np.int32)
-    markers[foreground > 0] = 0
-    seed_labels = []
-    for gid in range(1, group_count):
-        if gid in best_peaks:
-            _, py, px = best_peaks[gid]
-            seed_label = len(seed_labels) + 2
-            seed_labels.append(seed_label)
-            markers[py, px] = seed_label
-
-    if not seed_labels:
-        return ([], 0) if return_rejections else []
-
-    watershed_labels = cv2.watershed(image_bgr.copy(), markers)
-    filtered_labels = np.where(foreground > 0, watershed_labels, 0)
-    slices = scipy.ndimage.find_objects(filtered_labels)
-
-    contours = []
-    dropped_for_area = 0
-    for seed_label in seed_labels:
-        idx = seed_label - 1
-        if idx >= len(slices) or slices[idx] is None:
-            continue
-        ys, xs = slices[idx]
-        y0 = max(0, ys.start - 1)
-        y1 = min(height, ys.stop + 1)
-        x0 = max(0, xs.start - 1)
-        x1 = min(width, xs.stop + 1)
-        sub_mask = (filtered_labels[y0:y1, x0:x1] == seed_label).astype(np.uint8) * 255
-        if cv2.countNonZero(sub_mask) < min_area:
-            dropped_for_area += 1
-            continue
-        found, _ = cv2.findContours(
-            sub_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE, offset=(x0, y0)
-        )
-        if found:
-            contours.append(max(found, key=cv2.contourArea))
+    for component in range(1, count):
+        x, y, w, h, area = (int(v) for v in stats[component])
+        comp = np.where(comp_labels[y:y + h, x:x + w] == component, 255, 0).astype(np.uint8)
+        labels = _split_mask_recursive(comp, scale_x, scale_y, min_area_mm2)
+        labels = _relabel_connected(labels)
+        labels, merges = _merge_small_regions(labels, min_area)
+        merged_small += merges
+        for label in range(1, int(labels.max()) + 1):
+            region = (labels == label).astype(np.uint8) * 255
+            contour = _region_contour(region, offset=(x, y))
+            if contour is not None:
+                contours.append(contour)
     if return_rejections:
-        return contours, dropped_for_area
+        return contours, merged_small
     return contours
 
 
@@ -509,22 +1638,27 @@ def segment_grains(
     max_lb_ratio: float | None = None,
     min_solidity: float | None = None,
     return_diagnostics: bool = False,
+    tray_mode: str | None = "auto",
 ) -> list[np.ndarray] | tuple[list[np.ndarray], dict]:
-    """Find grain contours, ordered from left to right."""
+    """Find grain contours, ordered from left to right.
+
+    Border policy: components touching an image edge (or the ignored
+    calibration-card boundary) are partial grains; they are excluded
+    and tallied as "border_partial" instead of counted or dropped
+    silently.  This applies identically to blue/dark trays and to
+    split/no-split modes.
+    """
     if image_bgr is None or image_bgr.ndim != 3 or image_bgr.shape[2] != 3:
         raise ValueError("image_bgr must be a three-channel BGR image")
 
     height, width = image_bgr.shape[:2]
     card_start = min(CARD_IGNORE_X, width) if ignore_calibration_card else width
-    opening_kernel = cv2.getStructuringElement(
-        cv2.MORPH_ELLIPSE, OPENING_KERNEL_SIZE
-    )
+    scale_x, scale_y, mean_scale, is_calibrated = _resolve_scale(mm_per_pixel)
 
     # Normalize thresholds at the boundary
     if min_grain_area_mm2 is not None and (min_grain_area_mm2 <= 0 or not np.isfinite(min_grain_area_mm2)):
         min_grain_area_mm2 = MIN_GRAIN_AREA_MM2
     effective_min_mm2 = min_grain_area_mm2 if min_grain_area_mm2 is not None else MIN_GRAIN_AREA_MM2
-
     if min_grain_width_mm is not None and (min_grain_width_mm < 0 or not np.isfinite(min_grain_width_mm)):
         min_grain_width_mm = MIN_GRAIN_WIDTH_MM
     effective_min_w_mm = min_grain_width_mm if (min_grain_width_mm is not None and min_grain_width_mm > 0) else MIN_GRAIN_WIDTH_MM
@@ -535,97 +1669,32 @@ def segment_grains(
         min_solidity = MIN_CONTOUR_SOLIDITY
     effective_min_solidity = min_solidity if min_solidity is not None else MIN_CONTOUR_SOLIDITY
 
-    min_area_pixels, is_calibrated = calculate_min_pixel_area(
+    min_area_pixels, _ = calculate_min_pixel_area(
         mm_per_pixel, effective_min_mm2, image_shape=(height, width)
     )
 
-    def _filter_contours(raw_list: list[np.ndarray]) -> tuple[list[np.ndarray], int, dict[str, int]]:
-        valid = []
-        rej = 0
-        breakdown: dict[str, int] = {}
-        for c in raw_list:
-            is_valid, reason, _ = validate_grain_contour(
-                c,
-                mm_per_pixel=mm_per_pixel,
-                min_grain_area_mm2=effective_min_mm2,
-                min_grain_width_mm=effective_min_w_mm,
-                max_lb_ratio=effective_max_lb,
-                min_solidity=effective_min_solidity,
-            )
-            if is_valid:
-                valid.append(c)
-            else:
-                rej += 1
-                breakdown[reason] = breakdown.get(reason, 0) + 1
-        return valid, rej, breakdown
-
-    # Detect background type: Blue scanner tray vs dark/simulated tray
-    b_med = float(np.median(image_bgr[:, :, 0]))
-    r_med = float(np.median(image_bgr[:, :, 2]))
-    is_blue_tray = (b_med > r_med + 35)
-
+    # --- Foreground mask (blue tray vs dark tray), card cropped for both ---
+    # Explicit tray_mode wins over the whole-image median heuristic, which
+    # a dense grain frame can flip.
+    is_blue_tray, tray_mode_norm, tray_mode_source = _resolve_tray(
+        image_bgr, tray_mode
+    )
     if is_blue_tray:
-        # High contrast blue tray: rice grains have low (B - R)
         b, _, r = cv2.split(image_bgr)
         diff = b.astype(np.int16) - r.astype(np.int16)
         bg_diff = float(np.median(diff))
         mask = (diff < (bg_diff - 34.5)).astype(np.uint8) * 255
-
-        raw_contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        valid_lengths = [max(cv2.minAreaRect(c)[1]) for c in raw_contours if cv2.contourArea(c) > 50]
-        med_len = float(np.median(valid_lengths)) if valid_lengths else 85.0
-
-        scale_factor = min(height, width) / 2442.0
-        normalized_len = med_len / max(scale_factor, 1e-4)
-
-        if normalized_len < 60.0:
-            k_size = 3
-            sp = max(3, round(13.8 * scale_factor))
-            min_d = max(1.8, 7.40 * scale_factor)
-            min_a = min_area_pixels
-        elif normalized_len < 88.0:
-            k_size = 3
-            sp = max(4, round(20.0 * scale_factor))
-            min_d = max(2.2, 9.40 * scale_factor)
-            min_a = min_area_pixels
-        else:
-            k_size = 7
-            sp = max(5, round(23 * scale_factor))
-            min_d = max(2.5, 9.5 * scale_factor)
-            min_a = min_area_pixels
-
-        opened = cv2.morphologyEx(
-            mask,
-            cv2.MORPH_OPEN,
-            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_size, k_size)),
-        )
-        if split_touching:
-            contours, ws_dropped = _split_touching_grains(
-                image_bgr, opened, seed_spacing=sp, min_distance=min_d, min_area=min_a, return_rejections=True
-            )
-            valid_contours, rej_count, breakdown = _filter_contours(contours)
-            if ws_dropped > 0:
-                breakdown["below_min_pixel_area_watershed"] = ws_dropped
-            sorted_contours = sorted(valid_contours, key=lambda contour: cv2.minAreaRect(contour)[0][0])
-            total_rej = rej_count + ws_dropped
-            if return_diagnostics:
-                diag = {
-                    "min_grain_area_mm2": effective_min_mm2,
-                    "effective_min_pixel_area": min_area_pixels,
-                    "watershed_min_pixel_area": min_a,
-                    "mm_per_pixel": mm_per_pixel,
-                    "is_calibrated": is_calibrated,
-                    "contours_rejected": total_rej,
-                    "contours_retained": len(sorted_contours),
-                    "rejection_breakdown": breakdown,
-                }
-                return sorted_contours, diag
-            return sorted_contours
     else:
         gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
-        blurred = cv2.GaussianBlur(gray, BLUR_KERNEL_SIZE, 0)
-        # Estimate smooth local background via fast downscaled morphological opening
-        # to suppress uneven tray glare / blank-area reflections without affecting grains.
+        blur_x = _kernel_size(BLUR_DIAMETER_MM, scale_x)
+        blur_y = _kernel_size(BLUR_DIAMETER_MM, scale_y)
+        blurred = (
+            cv2.GaussianBlur(gray, (blur_x, blur_y), 0)
+            if blur_x > 1 or blur_y > 1 else gray
+        )
+        # Local-background (top-hat) estimate from the exact AgriVisio.zip
+        # version: suppress uneven tray glare / blank-area reflections
+        # without affecting grains.
         small_w = max(16, width // 4)
         small_h = max(16, height // 4)
         gray_small = cv2.resize(blurred, (small_w, small_h), interpolation=cv2.INTER_AREA)
@@ -649,128 +1718,185 @@ def segment_grains(
         )
         mask = np.zeros((height, width), dtype=np.uint8)
         mask[:, :card_start] = left_mask
-        # Reject dim blank-area specular glare that lacks sharp local contrast above the tray
-        # without ever punching holes in bright dense grain clusters.
+        # Reject dim blank-area specular glare that lacks sharp local
+        # contrast above the tray (exact-version behaviour, preserved).
         mask[(tophat < 18) & (blurred < max(otsu_threshold, MIN_THRESHOLD_BRIGHTNESS) + 25)] = 0
-        opened = cv2.morphologyEx(mask, cv2.MORPH_OPEN, opening_kernel)
         if split_touching:
-            # Suppress tray specular glare (bluish tray reflection vs warm grains)
+            # Strong-evidence glare removal only (see GLARE_* constants);
+            # closing + hole-fill below repairs any band it cuts.
             b, _, r = cv2.split(image_bgr)
             tray_glare = (
-                (b.astype(np.int16) - r.astype(np.int16) > 3)
-                & (r < 165)
+                (b.astype(np.int16) - r.astype(np.int16) > GLARE_MIN_BLUE_EXCESS)
+                & (r < GLARE_MAX_RED)
             )
-            opened[tray_glare] = 0
+            mask[tray_glare] = 0
+    if card_start < width:
+        mask[:, card_start:] = 0
+    foreground = _prepare_foreground(mask, scale_x, scale_y)
+    if card_start < width:
+        foreground[:, card_start:] = 0
 
-            # Only run watershed on merged/touching components; keep isolated single grains 1:1
-            comp_n, comp_lbls, comp_stats, _ = cv2.connectedComponentsWithStats(opened, connectivity=8)
-            valid_areas = [
-                int(comp_stats[cid, cv2.CC_STAT_AREA])
-                for cid in range(1, comp_n)
-                if comp_stats[cid, cv2.CC_STAT_AREA] >= min_area_pixels
-            ]
-            median_area = float(np.median(valid_areas)) if valid_areas else float(min_area_pixels)
-
-            single_contours: list[np.ndarray] = []
-            touching_mask = np.zeros_like(opened)
-            for cid in range(1, comp_n):
-                x, y, cw, ch, area = comp_stats[cid]
-                if area < max(1, int(min_area_pixels * 0.70)) or x + cw >= card_start:
-                    continue
-                sub = np.where(comp_lbls[y : y + ch, x : x + cw] == cid, 255, 0).astype(np.uint8)
-                found, _ = cv2.findContours(sub, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE, offset=(int(x), int(y)))
-                if not found:
-                    continue
-                c = max(found, key=cv2.contourArea)
-                hull_area = float(cv2.contourArea(cv2.convexHull(c)))
-                solidity = float(area / hull_area) if hull_area > 0 else 1.0
-                if area > median_area * 1.55 or solidity < 0.78:
-                    touching_mask[y : y + ch, x : x + cw] = cv2.bitwise_or(
-                        touching_mask[y : y + ch, x : x + cw], sub
-                    )
-                else:
-                    single_contours.append(c)
-
-            ws_contours: list[np.ndarray] = []
-            ws_dropped = 0
-            if cv2.countNonZero(touching_mask) > 0:
-                ws_contours, ws_dropped = _split_touching_grains(
-                    image_bgr, touching_mask, min_area=min_area_pixels, return_rejections=True
-                )
-
-            valid_contours, rej_count, breakdown = _filter_contours(single_contours + ws_contours)
-            if ws_dropped > 0:
-                breakdown["below_min_pixel_area_watershed"] = ws_dropped
-            sorted_contours = sorted(valid_contours, key=lambda contour: cv2.minAreaRect(contour)[0][0])
-            total_rej = rej_count + ws_dropped
-            if return_diagnostics:
-                diag = {
-                    "min_grain_area_mm2": effective_min_mm2,
-                    "effective_min_pixel_area": min_area_pixels,
-                    "mm_per_pixel": mm_per_pixel,
-                    "is_calibrated": is_calibrated,
-                    "contours_rejected": total_rej,
-                    "contours_retained": len(sorted_contours),
-                    "rejection_breakdown": breakdown,
-                }
-                return sorted_contours, diag
-            return sorted_contours
-
-    component_count, component_labels, stats, _ = cv2.connectedComponentsWithStats(
-        opened, connectivity=8
-    )
-
-    raw_found = []
-    comp_rejected = 0
-    # Conservative pre-filter (70% of min_area_pixels) ensures boundary-compensated contours
-    # are never prematurely discarded before validate_grain_contour evaluates them.
+    # --- Per-component splitting with full accounting ---
+    breakdown: dict[str, int] = {}
+    contours: list[np.ndarray] = []
+    border_partial = 0
+    assigned_pixels = 0
     prefilter_min_area = max(1, int(min_area_pixels * 0.70))
-    for component_id in range(1, component_count):
-        x, y, component_width, component_height, area = stats[component_id]
-        if area < prefilter_min_area or x + component_width >= card_start:
-            comp_rejected += 1
+    comp_count, comp_labels, stats, _ = cv2.connectedComponentsWithStats(
+        (foreground > 0).astype(np.uint8), connectivity=8
+    )
+    for component in range(1, comp_count):
+        x, y, w, h, area = (int(v) for v in stats[component])
+        if area < prefilter_min_area:
+            breakdown["below_min_pixel_area_or_card"] = (
+                breakdown.get("below_min_pixel_area_or_card", 0) + 1
+            )
             continue
-
-        component_mask = np.where(
-            component_labels[y : y + component_height, x : x + component_width]
-            == component_id,
-            255,
-            0,
+        comp = np.where(
+            comp_labels[y:y + h, x:x + w] == component, 255, 0
         ).astype(np.uint8)
-        found, _ = cv2.findContours(
-            component_mask,
-            cv2.RETR_EXTERNAL,
-            cv2.CHAIN_APPROX_SIMPLE,
-            offset=(int(x), int(y)),
-        )
-        raw_found.extend(found)
+        assigned_pixels += int(cv2.countNonZero(comp))
+        if split_touching:
+            labels = _split_mask_recursive(comp, scale_x, scale_y, effective_min_mm2)
+            labels = _relabel_connected(labels)
+        else:
+            labels = (comp > 0).astype(np.int32)
 
-    valid_contours, rej_count, breakdown = _filter_contours(raw_found)
-    if comp_rejected > 0:
-        breakdown["below_min_pixel_area_or_card"] = comp_rejected
-    total_rejected = comp_rejected + rej_count
-    sorted_contours = sorted(valid_contours, key=lambda contour: cv2.minAreaRect(contour)[0][0])
+        # Border policy at region level: a partial grain touching an
+        # image edge (or the ignored card boundary) is excluded and
+        # tallied; interior regions of a border-touching cluster are
+        # still counted.
+        slices = scipy.ndimage.find_objects(labels)
+        border_labels = []
+        for label, sl in enumerate(slices, 1):
+            if sl is None:
+                continue
+            gx0, gx1 = x + sl[1].start, x + sl[1].stop - 1
+            gy0, gy1 = y + sl[0].start, y + sl[0].stop - 1
+            if (
+                gx0 == 0 or gy0 == 0 or gx1 >= width - 1 or gy1 >= height - 1
+                or (ignore_calibration_card and card_start < width
+                    and gx1 >= card_start - 1)
+            ):
+                border_labels.append(label)
+        if border_labels:
+            border_partial += len(border_labels)
+            breakdown["border_partial"] = (
+                breakdown.get("border_partial", 0) + len(border_labels)
+            )
+            labels = np.where(np.isin(labels, border_labels), 0, labels)
+            labels = _compact_labels(labels.astype(np.int32))
+            if int(labels.max()) == 0:
+                continue
+        if split_touching:
+            labels, _ = _merge_small_regions(labels, min_area_pixels)
+
+        # Merge-back: an invalid small region joins its best neighbour
+        # when the union is still plausible as one grain, instead of
+        # being deleted and shrinking the neighbour.
+        while int(labels.max()) > 1:
+            counts = np.bincount(labels.ravel(), minlength=int(labels.max()) + 1)
+            areas = {label: int(counts[label]) for label in range(1, len(counts))}
+            median_area = float(np.median(list(areas.values())))
+            merged_any = False
+            for label in sorted(areas, key=lambda item: areas[item]):
+                if areas[label] > 0.6 * median_area:
+                    continue
+                region = (labels == label).astype(np.uint8) * 255
+                contour = _region_contour(region, offset=(x, y))
+                if contour is None:
+                    continue
+                valid, reason, _ = validate_grain_contour(
+                    contour, mm_per_pixel=mm_per_pixel,
+                    min_grain_area_mm2=effective_min_mm2,
+                    min_grain_width_mm=effective_min_w_mm,
+                    max_lb_ratio=effective_max_lb,
+                    min_solidity=effective_min_solidity,
+                    is_blue_tray=is_blue_tray,
+                )
+                if valid or reason not in (
+                    "below_min_area", "too_thin", "low_solidity", "near_zero_width",
+                ):
+                    continue
+                borders = _neighbour_borders(labels, label)
+                if not borders:
+                    continue
+                target = max(borders, key=lambda item: borders[item])
+                union = np.where(
+                    (labels == label) | (labels == target), 255, 0
+                ).astype(np.uint8)
+                if _is_implausible_single(_region_metrics(union, scale_x, scale_y)):
+                    continue
+                labels = _merge_region_into(labels, label, target)
+                merged_any = True
+                break
+            if not merged_any:
+                break
+
+        for label, sl in enumerate(scipy.ndimage.find_objects(labels), 1):
+            if sl is None:
+                continue
+            region = np.where(labels[sl] == label, 255, 0).astype(np.uint8)
+            if cv2.countNonZero(region) == 0:
+                continue
+            contour = _region_contour(
+                region, offset=(x + sl[1].start, y + sl[0].start)
+            )
+            if contour is None:
+                breakdown["degenerate_contour"] = (
+                    breakdown.get("degenerate_contour", 0) + 1
+                )
+                continue
+            valid, reason, _ = validate_grain_contour(
+                contour, mm_per_pixel=mm_per_pixel,
+                min_grain_area_mm2=effective_min_mm2,
+                min_grain_width_mm=effective_min_w_mm,
+                max_lb_ratio=effective_max_lb,
+                min_solidity=effective_min_solidity,
+                is_blue_tray=is_blue_tray,
+            )
+            if valid:
+                contours.append(contour)
+            else:
+                breakdown[reason] = breakdown.get(reason, 0) + 1
+
+    sorted_contours = sorted(
+        contours, key=lambda contour: cv2.minAreaRect(contour)[0][0]
+    )
     if return_diagnostics:
         diag = {
             "min_grain_area_mm2": effective_min_mm2,
             "effective_min_pixel_area": min_area_pixels,
+            "watershed_min_pixel_area": min_area_pixels,
             "mm_per_pixel": mm_per_pixel,
             "is_calibrated": is_calibrated,
-            "contours_rejected": total_rejected,
+            "contours_rejected": int(sum(breakdown.values())),
             "contours_retained": len(sorted_contours),
             "rejection_breakdown": breakdown,
+            "border_partial_count": border_partial,
+            "components_total": int(comp_count - 1),
+            "foreground_pixels": int(cv2.countNonZero(foreground)),
+            "assigned_pixels": int(assigned_pixels),
+            "is_blue_tray": bool(is_blue_tray),
+            "tray_mode": tray_mode_norm,
+            "tray_mode_source": tray_mode_source,
         }
         return sorted_contours, diag
     return sorted_contours
 
-
 def measure_grain(
-    contour: np.ndarray, image: np.ndarray, mm_per_pixel: float
+    contour: np.ndarray,
+    image: np.ndarray,
+    mm_per_pixel: float | tuple[float, float] | None,
+    tray_mode: str | None = "auto",
 ) -> dict:
-    """Measure one contour and return dimensions, colour, and shape features."""
-    b_chan = image[:, :, 0]
-    r_chan = image[:, :, 2]
-    is_blue_tray = float(np.median(b_chan)) > float(np.median(r_chan)) + 35
+    """Measure one contour and return dimensions, colour, and shape features.
+
+    ``mm_per_pixel=None`` measures estimated mm at assumed 0.12 mm/px.
+    Single-grain chalk uses within-grain contrast (chalk_basis says so);
+    batch analysis uses the batch cream reference instead.
+    """
+    is_blue_tray, _, _ = _resolve_tray(image, tray_mode)
     measurement, _ = _measure_grain_details(
         contour, image, mm_per_pixel, is_blue_tray=is_blue_tray
     )
@@ -817,6 +1943,16 @@ def _reason(
     model=None,
     important_features: list[str] | None = None,
 ) -> str:
+    if measurement.get("measurement_basis") == "estimated_uncalibrated":
+        ratio = measurement["length_mm"] / batch_median * 100 if batch_median else 0.0
+        return (
+            f"{label.capitalize()}: estimated length "
+            f"~{measurement['length_mm']:.1f} mm is {ratio:.0f}% of batch "
+            f"median ~{batch_median:.1f} mm. Uncalibrated image: "
+            "millimetres are estimates at an assumed scale of "
+            "0.12 mm/px; calibrate with a physical reference or verified "
+            "scanner DPI for accurate mm."
+        )
     ratio = measurement["length_mm"] / batch_median * 100 if batch_median else 0.0
     if important_features is None:
         if model is not None and hasattr(model, "feature_importances_"):
@@ -835,7 +1971,7 @@ def _reason(
 
 def _analyze_image(
     image_path: str,
-    mm_per_pixel: float | tuple[float, float],
+    mm_per_pixel: float | tuple[float, float] | None,
     output_dir: str,
     ignore_calibration_card: bool,
     split_touching: bool,
@@ -843,13 +1979,25 @@ def _analyze_image(
     min_grain_width_mm: float | None = None,
     max_lb_ratio: float | None = None,
     min_solidity: float | None = None,
+    tray_mode: str | None = "auto",
+    expected_length_mm: float | None = None,
 ) -> dict:
-    """Segment, measure, classify, and annotate grains in an image."""
-    if isinstance(mm_per_pixel, (tuple, list)):
-        if len(mm_per_pixel) != 2 or any(s <= 0 or not np.isfinite(s) for s in mm_per_pixel):
-            raise ValueError("mm_per_pixel must be greater than zero")
-    elif mm_per_pixel <= 0 or not np.isfinite(mm_per_pixel):
-        raise ValueError("mm_per_pixel must be greater than zero")
+    """Segment, measure, classify, and annotate grains in an image.
+
+    ``mm_per_pixel=None`` means uncalibrated: grains are counted and
+    measured in estimated millimetres at the assumed scale
+    DEFAULT_FALLBACK_SCALE (0.12 mm/px), labelled by scale-invariant
+    rules, and the classifier model is never loaded (its mm features
+    would be wrong-scale).
+    """
+    tray_mode = validate_tray_mode(tray_mode)
+    expected_length_mm = validate_expected_length_mm(expected_length_mm)
+    is_calibrated = mm_per_pixel is not None
+    if is_calibrated:
+        # Normalise to a validated (scale_x, scale_y) pair; a scalar stays
+        # scalar-shaped for diagnostics by collapsing equal components.
+        scale_x, scale_y = validate_scale(mm_per_pixel)  # type: ignore[arg-type]
+        mm_per_pixel = scale_x if scale_x == scale_y else (scale_x, scale_y)
     image = cv2.imread(str(image_path))
     if image is None:
         raise FileNotFoundError(f"Could not read grain image: {image_path}")
@@ -886,6 +2034,7 @@ def _analyze_image(
         ignore_calibration_card=ignore_calibration_card,
         split_touching=split_touching,
         return_diagnostics=True,
+        tray_mode=tray_mode,
     )
     LOGGER.info(
         "Grain segmentation diagnostics: %d retained, %d rejected (effective_min_pixels=%d, %.2f mm², breakdown=%s)",
@@ -895,19 +2044,12 @@ def _analyze_image(
         diag["min_grain_area_mm2"],
         diag.get("rejection_breakdown", {}),
     )
-    b_chan = image[:, :, 0]
-    r_chan = image[:, :, 2]
-    is_blue_tray = float(np.median(b_chan)) > float(np.median(r_chan)) + 35
+    is_blue_tray = bool(diag["is_blue_tray"])
 
-    raw_details = []
-    for contour in contours:
-        try:
-            m, s = _measure_grain_details(
-                contour, image, mm_per_pixel, is_blue_tray=is_blue_tray
-            )
-            raw_details.append((m, s, contour))
-        except ValueError as exc:
-            LOGGER.warning("Skipping degenerate contour during analysis: %s", exc)
+    # Two-pass: batch cream reference first, then per-grain chalk.
+    raw_details, chalk_basis = _measure_batch_details(
+        contours, image, mm_per_pixel, is_blue_tray=is_blue_tray
+    )
 
     # Use contour validator physical-limit decision with unrounded measurements,
     # ensuring grains admitted by contour validation are not rejected due to rounded values
@@ -921,36 +2063,120 @@ def _analyze_image(
             min_grain_width_mm=effective_min_w,
             max_lb_ratio=effective_max_lb,
             min_solidity=effective_min_solidity,
+            is_blue_tray=is_blue_tray,
         )[0]
     ]
+    # Batch median in mm (estimated mm when uncalibrated); the broken
+    # rule (75% of median) is scale-invariant either way.
     lengths = [measurement["length_mm"] for measurement, _ in details]
     batch_median = float(np.median(lengths)) if lengths else 0.0
     annotated = image.copy()
     grains = []
 
     if details:
-        bundle = _load_model()
-        model = bundle["model"]
-        top_features = bundle.get("top_features")
-        features = [
-            feature_vector(measurement, saturation)
-            for measurement, saturation in details
-        ]
-        probabilities = model.predict_proba(features)
-        classes = list(model.classes_)
+        if is_calibrated:
+            bundle = _load_model()
+            model = bundle["model"]
+            top_features = bundle.get("top_features")
+            features = [
+                feature_vector(measurement, saturation)
+                for measurement, saturation in details
+            ]
+            probabilities = model.predict_proba(features)
+            classes = list(model.classes_)
+        else:
+            # Assumed scale -> wrong-scale mm features -> classifier must not run.
+            model = None
+            top_features = None
+            probabilities = [None] * len(details)
+            classes = []
         for grain_id, ((measurement, grain_sat), row_probabilities) in enumerate(
             zip(details, probabilities), start=1
         ):
-            # Broken threshold matches 75% whole-grain agronomic standard
-            broken_threshold = max(2.50, batch_median * 0.75) if batch_median else 5.50
+            # Broken threshold matches 75% whole-grain agronomic standard.
+            # A supplied expected whole-grain length (variety reference)
+            # wins over the batch median, which a mostly-broken batch
+            # would drag down.  The 2.50 mm floor only applies to the
+            # median-based calibrated rule.  Uncalibrated batches keep the
+            # median rule (expected mm is not comparable at assumed scale).
+            if is_calibrated and expected_length_mm is not None:
+                broken_threshold = 0.75 * expected_length_mm
+            elif is_calibrated:
+                broken_threshold = max(2.50, batch_median * 0.75) if batch_median else 5.50
+            else:
+                broken_threshold = batch_median * 0.75
             # Chalky threshold matches IRRI/USDA standard (>= 20% chalkiness)
             chalk_threshold = 0.20
             discolor_threshold = 155.0
             mean_intensity = float(np.mean(measurement["mean_rgb"]))
             mean_r, mean_g, mean_b = measurement["mean_rgb"]
 
+            # Multi-label defect flags, computed independently so
+            # co-occurring defects are not hidden by the primary label.
+            # Primary-label precedence below is unchanged:
+            # discolored > chalky > broken > good.
+            ml_label = None
+            ml_conf = 0.0
+            if is_calibrated and not is_blue_tray:
+                best_index = int(np.argmax(row_probabilities))
+                ml_label = str(classes[best_index])
+                ml_conf = float(row_probabilities[best_index])
+            physically_discolored = (
+                (mean_intensity < 155.0)
+                or (mean_r > mean_b + 50 and mean_g < 190)
+                or (grain_sat > 58.0 and mean_r > mean_b + 38)
+            )
             if is_blue_tray:
-                if mean_intensity < discolor_threshold or (mean_r > mean_b + 40):
+                discolored_flag = (
+                    mean_intensity < discolor_threshold
+                    or (mean_r > mean_b + 40)
+                )
+            elif ml_label is not None:
+                discolored_flag = physically_discolored or (
+                    ml_label == "discolored"
+                    and (mean_intensity < 170.0 or mean_r > mean_b + 45 or grain_sat > 52.0)
+                )
+            else:
+                discolored_flag = physically_discolored
+            length_for_broken = measurement["length_mm"]
+            flags = {
+                "chalky": bool(
+                    measurement["chalk_fraction"] >= chalk_threshold
+                ),
+                "broken": bool(length_for_broken < broken_threshold),
+                "discolored": bool(discolored_flag),
+            }
+
+            if not is_calibrated:
+                # Scale-invariant rules only; confidence capped because
+                # mm size is estimated and the classifier is not run.
+                if flags["discolored"]:
+                    label = "discolored"
+                    confidence = 0.80
+                    reason_text = _reason(label, measurement, batch_median)
+                elif measurement["chalk_fraction"] >= chalk_threshold:
+                    label = "chalky"
+                    confidence = 0.80
+                    reason_text = (
+                        f"Chalky kernel ({measurement['chalk_fraction']*100:.1f}% >= "
+                        f"{chalk_threshold*100:.0f}% chalkiness). "
+                        + _reason(label, measurement, batch_median)
+                    )
+                elif measurement["length_mm"] < broken_threshold:
+                    label = "broken"
+                    confidence = 0.80
+                    reason_text = (
+                        f"Broken grain estimated length "
+                        f"~{measurement['length_mm']:.2f} mm "
+                        f"(< 75% of batch median ~{batch_median:.2f} mm). "
+                        + _reason(label, measurement, batch_median)
+                    )
+                else:
+                    label = "good"
+                    confidence = 0.78
+                    reason_text = _reason(label, measurement, batch_median)
+            elif is_blue_tray:
+                if flags["discolored"]:
                     label = "discolored"
                     confidence = 0.92
                     reason_text = (
@@ -975,18 +2201,11 @@ def _analyze_image(
                         f"Whole grain with normal translucency and length {measurement['length_mm']:.2f} mm."
                     )
             else:
-                best_index = int(np.argmax(row_probabilities))
-                ml_label = str(classes[best_index])
-                ml_conf = float(row_probabilities[best_index])
-
                 # Adhere strictly to agronomic grading standards (IRRI / USDA / ISO 7301):
-                # 1. Discoloration / microbial stain (guard healthy warm-cream grains from white-balance false positives)
-                physically_discolored = (
-                    (mean_intensity < 155.0)
-                    or (mean_r > mean_b + 50 and mean_g < 190)
-                    or (grain_sat > 58.0 and mean_r > mean_b + 38)
-                )
-                if physically_discolored or (ml_label == "discolored" and (mean_intensity < 170.0 or mean_r > mean_b + 45 or grain_sat > 52.0)):
+                # 1. Discoloration / microbial stain (guard healthy
+                # warm-cream grains from white-balance false positives;
+                # preserved from the exact AgriVisio.zip version)
+                if flags["discolored"]:
                     label = "discolored"
                     confidence = ml_conf if ml_label == "discolored" else 0.91
                     reason_text = _reason(
@@ -1029,6 +2248,7 @@ def _analyze_image(
                 "id": grain_id,
                 **measurement,
                 "label": label,
+                "flags": flags,
                 "confidence": round(confidence, 4),
                 "low_confidence": confidence < LOW_CONFIDENCE_THRESHOLD,
                 "reason": reason_text,
@@ -1063,19 +2283,36 @@ def _analyze_image(
     return {
         "annotated_image_path": str(annotated_path),
         "grains": grains,
+        "diagnostics": diag,
+        "is_blue_tray": bool(is_blue_tray),
+        "tray_mode": tray_mode,
+        "tray_mode_source": diag.get("tray_mode_source", "auto"),
+        "chalk_basis": chalk_basis,
+        "expected_length_mm": expected_length_mm,
     }
 
 
 def analyze_image(
     image_path: str,
-    mm_per_pixel: float,
+    mm_per_pixel: float | tuple[float, float] | None,
     output_dir: str,
     min_grain_area_mm2: float | None = None,
     min_grain_width_mm: float | None = None,
     max_lb_ratio: float | None = None,
     min_solidity: float | None = None,
+    tray_mode: str | None = "auto",
+    expected_length_mm: float | None = None,
 ) -> dict:
-    """Analyze a simulated scene while excluding its calibration card."""
+    """Analyze a simulated scene while excluding its calibration card.
+
+    Simulated scenes have a known scale, so mm_per_pixel is required.
+    """
+    if mm_per_pixel is None:
+        raise ValueError(
+            "analyze_image requires a calibrated mm_per_pixel scale; "
+            "use analyze_uploaded_image(..., None, ...) for uncalibrated "
+            "estimated-mm analysis."
+        )
     return _analyze_image(
         image_path,
         mm_per_pixel,
@@ -1086,19 +2323,28 @@ def analyze_image(
         min_grain_width_mm=min_grain_width_mm,
         max_lb_ratio=max_lb_ratio,
         min_solidity=min_solidity,
+        tray_mode=tray_mode,
+        expected_length_mm=expected_length_mm,
     )
 
 
 def analyze_uploaded_image(
     image_path: str,
-    mm_per_pixel: float,
+    mm_per_pixel: float | tuple[float, float] | None,
     output_dir: str,
     min_grain_area_mm2: float | None = None,
     min_grain_width_mm: float | None = None,
     max_lb_ratio: float | None = None,
     min_solidity: float | None = None,
+    tray_mode: str | None = "auto",
+    expected_length_mm: float | None = None,
 ) -> dict:
-    """Analyze a full uploaded photo and split touching grains."""
+    """Analyze a full uploaded photo and split touching grains.
+
+    ``mm_per_pixel=None`` means uncalibrated: millimetres are estimates
+    at the assumed scale 0.12 mm/px (measurement_basis=
+    "estimated_uncalibrated" on every grain).
+    """
     return _analyze_image(
         image_path,
         mm_per_pixel,
@@ -1109,6 +2355,8 @@ def analyze_uploaded_image(
         min_grain_width_mm=min_grain_width_mm,
         max_lb_ratio=max_lb_ratio,
         min_solidity=min_solidity,
+        tray_mode=tray_mode,
+        expected_length_mm=expected_length_mm,
     )
 
 
@@ -1129,6 +2377,8 @@ def compute_batch_summary(
     - Admitted boundary-compensated fragments (using effective width) are included in morphometrics.
     - Floating-point display rounding of L/B ratio does not discard borderline admitted grains.
     - Empty or invalid batches do not raise ZeroDivisionError or produce NaN.
+    - Uncalibrated grains carry estimated mm at the assumed scale, so
+      mm means are present; pixel means are reported alongside.
     """
     if counts is None:
         counts = {
@@ -1156,20 +2406,74 @@ def compute_batch_summary(
             and np.isfinite(g.get("width_mm", 0.0))
             and g.get("length_mm", 0.0) > 0.0
             and g.get("width_mm", 0.0) > 0.0
-            and g.get("effective_width_mm", g.get("width_mm", 0.0)) >= min_grain_width_mm
+            and (
+                g.get("effective_width_mm")
+                if g.get("effective_width_mm") is not None
+                else g.get("width_mm", 0.0)
+            ) >= min_grain_width_mm
+            and 0.5 <= g.get("unrounded_lb_ratio", g.get("lb_ratio", 0.0)) <= (max_plausible_lb_ratio + 0.005)
+        )
+    ]
+
+    # Pixel morphometrics (present for calibrated and uncalibrated grains)
+    valid_px_grains = [
+        g
+        for g in grains
+        if (
+            g.get("length_px") is not None
+            and g.get("width_px") is not None
+            and g.get("lb_ratio") is not None
+            and np.isfinite(g.get("length_px", 0.0))
+            and np.isfinite(g.get("width_px", 0.0))
+            and np.isfinite(g.get("lb_ratio", 0.0))
+            and g.get("length_px", 0.0) > 0.0
+            and g.get("width_px", 0.0) > 0.0
             and 0.5 <= g.get("unrounded_lb_ratio", g.get("lb_ratio", 0.0)) <= (max_plausible_lb_ratio + 0.005)
         )
     ]
 
     valid_lengths = [float(g["length_mm"]) for g in valid_grains]
     valid_widths = [float(g["width_mm"]) for g in valid_grains]
-    valid_lb_ratios = [float(g["lb_ratio"]) for g in valid_grains]
+    valid_lengths_px = [float(g["length_px"]) for g in valid_px_grains]
+    valid_widths_px = [float(g["width_px"]) for g in valid_px_grains]
+    # L/B is scale-invariant, so uncalibrated grains still contribute.
+    lb_source = valid_grains if valid_grains else valid_px_grains
+    valid_lb_ratios = [float(g["lb_ratio"]) for g in lb_source]
 
-    # Calculate robust summary statistics
-    mean_length = round(float(np.mean(valid_lengths)), 2) if valid_lengths else 0.0
-    std_length = round(float(np.std(valid_lengths, ddof=0)), 2) if len(valid_lengths) > 1 else 0.0
-    mean_width = round(float(np.mean(valid_widths)), 2) if valid_widths else 0.0
+    # Calculate robust summary statistics. mm means are None when no
+    # calibrated grain exists; they are never filled from a guessed scale.
+    mean_length = round(float(np.mean(valid_lengths)), 2) if valid_lengths else None
+    if len(valid_lengths) > 1:
+        std_length = round(float(np.std(valid_lengths, ddof=0)), 2)
+    elif valid_lengths:
+        std_length = 0.0
+    else:
+        std_length = None
+    mean_width = round(float(np.mean(valid_widths)), 2) if valid_widths else None
+    mean_length_px = (
+        round(float(np.mean(valid_lengths_px)), 2) if valid_lengths_px else None
+    )
+    if len(valid_lengths_px) > 1:
+        std_length_px = round(float(np.std(valid_lengths_px, ddof=0)), 2)
+    elif valid_lengths_px:
+        std_length_px = 0.0
+    else:
+        std_length_px = None
+    mean_width_px = (
+        round(float(np.mean(valid_widths_px)), 2) if valid_widths_px else None
+    )
     mean_lb = round(float(np.mean(valid_lb_ratios)), 2) if valid_lb_ratios else 0.0
+
+    # Multi-label flag counts (a grain can count under several flags);
+    # primary-label counts above are unchanged.  Older grains without
+    # flags fall back to their primary label.
+    flag_counts = {
+        flag: sum(
+            bool(grain.get("flags", {}).get(flag, grain.get("label") == flag))
+            for grain in grains
+        )
+        for flag in ("chalky", "broken", "discolored")
+    }
 
     confidences = [
         float(g["confidence"])
@@ -1182,10 +2486,14 @@ def compute_batch_summary(
     return {
         "total_grains": total_grains,
         "counts": counts,
+        "flag_counts": flag_counts,
         "percent": percent,
         "mean_length_mm": mean_length,
         "std_length_mm": std_length,
         "mean_width_mm": mean_width,
+        "mean_length_px": mean_length_px,
+        "std_length_px": std_length_px,
+        "mean_width_px": mean_width_px,
         "mean_lb_ratio": mean_lb,
         "mean_confidence": mean_confidence,
         "low_confidence_count": low_confidence_count,

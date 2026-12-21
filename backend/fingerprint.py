@@ -14,6 +14,13 @@ from typing import Any
 FINGERPRINT_SCHEMA_VERSION = "v1"
 
 
+def _round_or_none(value: Any, digits: int) -> float | None:
+    """Round a numeric summary value, preserving None (uncalibrated mm)."""
+    if value is None:
+        return None
+    return round(float(value), digits)
+
+
 def compute_batch_fingerprint(
     counts: dict[str, int],
     summary: dict[str, Any],
@@ -49,10 +56,11 @@ def compute_batch_fingerprint(
         "class_counts": {lbl: int(counts.get(lbl, 0)) for lbl in ordered_labels},
         "vector": vector,
         "total_grains": int(summary.get("total_grains", total)),
-        "mean_length_mm": round(float(summary.get("mean_length_mm", 0.0)), 3),
-        "mean_width_mm": round(float(summary.get("mean_width_mm", 0.0)), 3),
-        "mean_lb_ratio": round(float(summary.get("mean_lb_ratio", 0.0)), 3),
-        "std_length_mm": round(float(summary.get("std_length_mm", 0.0)), 3),
+        "mean_length_mm": _round_or_none(summary.get("mean_length_mm"), 3),
+        "mean_width_mm": _round_or_none(summary.get("mean_width_mm"), 3),
+        "mean_lb_ratio": _round_or_none(summary.get("mean_lb_ratio"), 3),
+        "std_length_mm": _round_or_none(summary.get("std_length_mm"), 3),
+        "mean_length_px": _round_or_none(summary.get("mean_length_px"), 3),
         "calibration_status": (calibration or {}).get("calibration_status", "UNKNOWN"),
         "mm_per_pixel": round(float((calibration or {}).get("mm_per_pixel", 0.0)), 5)
         if (calibration or {}).get("mm_per_pixel") is not None

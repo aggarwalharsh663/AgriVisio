@@ -1,11 +1,11 @@
 {
   "artifact_name": "model.joblib",
   "model_file": "model.joblib",
-  "model_version": "2.0.0-20261216_043731",
-  "architecture": "xgboost-cuda (3.4.1)",
-  "framework_version": "xgboost==3.4.1",
-  "sha256": "7f0b3ccbdef399c2dfbc5ce06e5c003391a28b4dd1d7f5a0b814fa1357a49f46",
-  "size_bytes": 1125291,
+  "model_version": "2.1.0-20261221_144953",
+  "architecture": "xgboost-cpu (3.5.0)",
+  "framework_version": "xgboost==3.5.0",
+  "sha256": "20b67c669cee320c66d4f52c8c2e8a40e26009b5344bbc15cd729b9cfd40cbd9",
+  "size_bytes": 3629466,
   "classes": [
     "good",
     "broken",
@@ -28,45 +28,52 @@
     "mean_blue",
     "saturation"
   ],
-  "training_date": "2026-12-16T04:38:31.185779+00:00",
-  "dataset_fingerprint": "fb68d3ffe944b1b1",
+  "training_date": "2026-12-21T14:49:53.938460+00:00",
+  "dataset_fingerprint": "841f2906ab4a786c",
   "training_config": {
     "framework": "xgboost",
-    "device": "CUDA",
+    "device": "CPU",
     "seed": 1729,
-    "batch_size": 256,
-    "epochs": 800,
-    "learning_rate": 0.04
+    "n_estimators": 500,
+    "max_depth": 6,
+    "learning_rate": 0.05,
+    "subsample": 0.9,
+    "colsample_bytree": 0.9,
+    "scenes": "40 dark seeds x3 lightings + 20 blue seeds x2 lightings, 80 grains, touching+jitter",
+    "split": "scene-grouped by seed+tray 60/20/20 train/val/test; final refit train+val",
+    "chalk_feature": "P3 batch-relative chalk_fraction (current pipeline)",
+    "matched_grains": 12800,
+    "truth_grains": 12800
   },
   "evaluation_metrics": {
-    "test_samples": 2160,
-    "accuracy": 0.9991,
-    "macro_f1": 0.9987,
-    "weighted_f1": 0.9991,
+    "test_samples": 2560,
+    "accuracy": 0.930859375,
+    "macro_f1": 0.8664784125659056,
+    "weighted_f1": 0.9251420180639196,
     "per_class": {
       "good": {
-        "precision": 0.9986,
-        "recall": 1.0,
-        "f1_score": 0.9993,
-        "support": 1470
+        "precision": 0.9317312943746586,
+        "recall": 0.9704209328782708,
+        "f1_score": 0.9506826414042909,
+        "support": 1758
       },
       "broken": {
-        "precision": 1.0,
-        "recall": 1.0,
-        "f1_score": 1.0,
-        "support": 315
+        "precision": 0.992462311557789,
+        "recall": 0.992462311557789,
+        "f1_score": 0.992462311557789,
+        "support": 398
       },
       "chalky": {
-        "precision": 1.0,
-        "recall": 0.9912,
-        "f1_score": 0.9956,
-        "support": 228
+        "precision": 0.6597222222222222,
+        "recall": 0.4439252336448598,
+        "f1_score": 0.5307262569832403,
+        "support": 214
       },
       "discolored": {
         "precision": 1.0,
-        "recall": 1.0,
-        "f1_score": 1.0,
-        "support": 147
+        "recall": 0.9842105263157894,
+        "f1_score": 0.9920424403183024,
+        "support": 190
       }
     },
     "confusion_matrix": {
@@ -78,35 +85,162 @@
       ],
       "matrix": [
         [
-          1470,
-          0,
+          1706,
+          3,
+          49,
+          0
+        ],
+        [
+          3,
+          395,
           0,
           0
         ],
         [
+          119,
           0,
-          315,
-          0,
+          95,
           0
         ],
         [
-          2,
-          0,
-          226,
-          0
-        ],
-        [
+          3,
           0,
           0,
-          0,
-          147
+          187
         ]
       ]
     },
-    "inference_latency_total_ms": 7.219,
-    "inference_latency_per_grain_ms": 0.0033,
-    "model_size_bytes": 0,
-    "model_size_mb": 0.0,
+    "validation": {
+      "accuracy": 0.9338709677419355,
+      "macro_f1": 0.884778494793117,
+      "weighted_f1": 0.9290926526222778,
+      "per_class": {
+        "good": {
+          "precision": 0.9343802579921481,
+          "recall": 0.9725627553998832,
+          "f1_score": 0.9530892448512586,
+          "support": 1713
+        },
+        "broken": {
+          "precision": 0.9847094801223242,
+          "recall": 0.9817073170731707,
+          "f1_score": 0.983206106870229,
+          "support": 328
+        },
+        "chalky": {
+          "precision": 0.7515923566878981,
+          "recall": 0.5198237885462555,
+          "f1_score": 0.6145833333333334,
+          "support": 227
+        },
+        "discolored": {
+          "precision": 0.9859154929577465,
+          "recall": 0.9905660377358491,
+          "f1_score": 0.9882352941176471,
+          "support": 212
+        }
+      },
+      "confusion_matrix": {
+        "labels": [
+          "good",
+          "broken",
+          "chalky",
+          "discolored"
+        ],
+        "matrix": [
+          [
+            1666,
+            5,
+            39,
+            3
+          ],
+          [
+            6,
+            322,
+            0,
+            0
+          ],
+          [
+            109,
+            0,
+            118,
+            0
+          ],
+          [
+            2,
+            0,
+            0,
+            210
+          ]
+        ]
+      }
+    },
+    "rules_only_test": {
+      "accuracy": 0.86328125,
+      "macro_f1": 0.7557776254226518,
+      "weighted_f1": 0.8664689124490013,
+      "per_class": {
+        "good": {
+          "precision": 0.9340788699234844,
+          "recall": 0.9027303754266212,
+          "f1_score": 0.9181371131038473,
+          "support": 1758
+        },
+        "broken": {
+          "precision": 1.0,
+          "recall": 0.8592964824120602,
+          "f1_score": 0.9243243243243243,
+          "support": 398
+        },
+        "chalky": {
+          "precision": 0.5822784810126582,
+          "recall": 0.42990654205607476,
+          "f1_score": 0.4946236559139785,
+          "support": 214
+        },
+        "discolored": {
+          "precision": 0.5235457063711911,
+          "recall": 0.9947368421052631,
+          "f1_score": 0.6860254083484574,
+          "support": 190
+        }
+      },
+      "confusion_matrix": {
+        "labels": [
+          "good",
+          "broken",
+          "chalky",
+          "discolored"
+        ],
+        "matrix": [
+          [
+            1587,
+            0,
+            64,
+            107
+          ],
+          [
+            0,
+            342,
+            2,
+            54
+          ],
+          [
+            111,
+            0,
+            92,
+            11
+          ],
+          [
+            1,
+            0,
+            0,
+            189
+          ]
+        ]
+      }
+    },
+    "note": "Held-out SIMULATOR scenes only (train-split model). Not real-world accuracy.",
     "generalization": {
       "varieties": {
         "status": "UNVERIFIED (insufficient real-world coverage)",
@@ -128,8 +262,6 @@
         "status": "UNVERIFIED (insufficient real-world coverage)",
         "values": []
       }
-    },
-    "training_seconds": 1.49,
-    "training_device": "CUDA"
+    }
   }
 }

@@ -17,6 +17,11 @@ sys.path.insert(0, str(PROJECT_ROOT))
 import cv2
 import numpy as np
 
+from backend.grain_analysis import (
+    validate_expected_length_mm,
+    validate_scale,
+    validate_tray_mode,
+)
 from backend.hardware_scanner import (
     HardwareScanUnsupportedError,
     ScannerNotFoundError,
@@ -235,6 +240,12 @@ def handle_scan_upload(data: dict) -> dict:
     reference_pixels = _parse_calibration_float(
         data.get("reference_pixels"), "reference_pixels"
     )
+    tray_mode = validate_tray_mode(data.get("tray_mode"))
+    expected_length_mm = validate_expected_length_mm(
+        _parse_calibration_float(
+            data.get("expected_length_mm"), "expected_length_mm"
+        )
+    )
 
     if (reference_length_mm is not None and reference_pixels is None) or (
         reference_length_mm is None and reference_pixels is not None
@@ -252,6 +263,8 @@ def handle_scan_upload(data: dict) -> dict:
         calibration_mm_per_pixel=calibration_mm_per_pixel,
         reference_length_mm=reference_length_mm,
         reference_pixels=reference_pixels,
+        tray_mode=tray_mode,
+        expected_length_mm=expected_length_mm,
     )
 
 
@@ -263,6 +276,16 @@ def handle_scan_hardware(data: dict) -> dict:
     calibration_mm_per_pixel = _parse_calibration_float(
         data.get("calibration_mm_per_pixel"), "calibration_mm_per_pixel"
     )
+    tray_mode = validate_tray_mode(data.get("tray_mode"))
+    expected_length_mm = validate_expected_length_mm(
+        _parse_calibration_float(
+            data.get("expected_length_mm"), "expected_length_mm"
+        )
+    )
+    if calibration_mm_per_pixel is not None:
+        # Explicit scale is a calibration claim: reject implausible
+        # values (unit mistakes) instead of silently ignoring them.
+        validate_scale(calibration_mm_per_pixel)
     scanner_dpi = data.get("scanner_dpi") or data.get("dpi")
     if scanner_dpi is not None:
         try:
@@ -270,9 +293,22 @@ def handle_scan_hardware(data: dict) -> dict:
                 scanner_dpi = (float(scanner_dpi[0]), float(scanner_dpi[1]))
             else:
                 scanner_dpi = float(scanner_dpi)
-                if scanner_dpi <= 0 or not np.isfinite(scanner_dpi):
-                    scanner_dpi = None
-        except (ValueError, TypeError):
+            dpi_values = (
+                scanner_dpi
+                if isinstance(scanner_dpi, tuple)
+                else (scanner_dpi, scanner_dpi)
+            )
+            if any(
+                not np.isfinite(d) or not (25.0 <= d <= 12000.0)
+                for d in dpi_values
+            ):
+                raise ValueError(
+                    "Scanner DPI must be between 25 and 12000; "
+                    "check for a unit mistake."
+                )
+        except ValueError:
+            raise
+        except (TypeError,):
             scanner_dpi = None
 
     if not sample_name or len(sample_name) > 80:
@@ -301,6 +337,8 @@ def handle_scan_hardware(data: dict) -> dict:
         reference_type=calib["calibration_reference_type"],
         scanner_dpi=calib["scanner_dpi"],
         source_type="FLATBED_SCANNER",
+        tray_mode=tray_mode,
+        expected_length_mm=expected_length_mm,
     )
 
 
