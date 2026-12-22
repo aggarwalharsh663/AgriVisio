@@ -545,7 +545,7 @@ def _resolve_tray(
 def _eroded_grain_mask(
     contour: np.ndarray, box_width: int, box_height: int,
     offset_x: int, offset_y: int, mean_scale: float,
-) -> np.ndarray:
+) -> tuple[np.ndarray, np.ndarray]:
     """Filled contour mask eroded ~CHALK_ERODE_MM; uneroded if that empties it.
 
     The rim of a grain carries shadow, tray bleed and threshold-edge
@@ -562,20 +562,20 @@ def _eroded_grain_mask(
     )
     eroded = cv2.erode(mask, kernel)
     if cv2.countNonZero(eroded) < 20:
-        return mask
-    return eroded
+        return mask, mask
+    return eroded, mask
 
 
 def _grain_crop(
     contour: np.ndarray, image: np.ndarray, mean_scale: float
 ) -> tuple[np.ndarray, np.ndarray, tuple[int, int, int, int]]:
-    """Return (crop_rgb, eroded_mask, bbox) for one contour."""
+    """Return (crop_rgb, eroded_mask, bbox, filled_mask) for a contour."""
     x, y, box_width, box_height = cv2.boundingRect(contour)
     crop_bgr = image[y : y + box_height, x : x + box_width]
-    mask = _eroded_grain_mask(
+    mask, filled = _eroded_grain_mask(
         contour, box_width, box_height, x, y, mean_scale
     )
-    return crop_bgr[:, :, ::-1], mask, (x, y, box_width, box_height)
+    return crop_bgr[:, :, ::-1], mask, (x, y, box_width, box_height), filled
 
 
 def _colour_reference(median_rgb: np.ndarray) -> dict:
@@ -619,12 +619,15 @@ def _chalk_fraction(
     denom = int(inside.sum())
     if denom == 0:
         return 0.0
-    rgb = crop_rgb.astype(np.float64)
-    ratios = rgb / reference["rgb"][None, None, :]
-    r_ratio, g_ratio, b_ratio = ratios[:, :, 0], ratios[:, :, 1], ratios[:, :, 2]
-    median_ratio = np.median(ratios, axis=2)
-    spread = rgb.max(axis=2) - rgb.min(axis=2)
-    value = rgb.max(axis=2)
+    # Work on eroded-mask pixels only (a rotated grain's bounding box
+    # is mostly background), in float32.
+    rgb = crop_rgb[inside].astype(np.float32)
+    ratios = rgb / reference["rgb"].astype(np.float32)[None, :]
+    r_ratio, g_ratio, b_ratio = ratios[:, 0], ratios[:, 1], ratios[:, 2]
+    median_ratio = (
+        ratios.sum(axis=1) - ratios.min(axis=1) - ratios.max(axis=1))
+    spread = rgb.max(axis=1) - rgb.min(axis=1)
+    value = rgb.max(axis=1)
     saturation = np.where(value > 0, 255.0 * spread / np.maximum(value, 1.0), 0.0)
 
     ratio_rule = (
@@ -639,7 +642,10 @@ def _chalk_fraction(
         & (value >= CHALK_VALUE_RATIO * reference["value"])
         & (b_ratio >= 1.02)
     )
-    chalk = ((ratio_rule | neutral_rule) & inside).astype(np.uint8) * 255
+    chalk = np.zeros(eroded_mask.shape, dtype=np.uint8)
+    chalk_inside = np.zeros(denom, dtype=np.uint8)
+    chalk_inside[ratio_rule | neutral_rule] = 255
+    chalk[inside] = chalk_inside
 
     open_px = max(1, int(round(CHALK_OPEN_DIAMETER_MM / mean_scale)))
     kernel = cv2.getStructuringElement(
@@ -663,6 +669,7 @@ def _measure_grain_details(
     is_blue_tray: bool = False,
     chalk_reference: dict | None = None,
     chalk_basis: str | None = None,
+    _crop: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
 ) -> tuple[dict, float]:
     """Measure one grain; return dimensions and mean HSV saturation.
 
@@ -688,29 +695,30 @@ def _measure_grain_details(
     x, y, box_width, box_height = cv2.boundingRect(contour)
 
     crop_bgr = image[y : y + box_height, x : x + box_width]
-    contour_mask = np.zeros((box_height, box_width), dtype=np.uint8)
-    cv2.drawContours(
-        contour_mask, [contour - [x, y]], -1, 255, thickness=cv2.FILLED
-    )
+    if _crop is not None:
+        contour_mask = _crop[2]
+    else:
+        contour_mask = np.zeros((box_height, box_width), dtype=np.uint8)
+        cv2.drawContours(
+            contour_mask, [contour - [x, y]], -1, 255, thickness=cv2.FILLED
+        )
     grain_pixels = contour_mask > 0
     grain_bgr = crop_bgr[grain_pixels]
     if grain_bgr.size == 0:
         raise ValueError("contour does not contain any image pixels")
 
-    grain_hsv = cv2.cvtColor(
-        grain_bgr.reshape(-1, 1, 3), cv2.COLOR_BGR2HSV
-    ).reshape(-1, 3)
     grain_rgb = grain_bgr[:, ::-1]
     # P3 batch-relative chalk: eroded-mask denominator (rim/shadow
     # excluded), one model for both trays.  Without a batch reference
     # (single-grain measurement) the grain's own median is the cream
     # reference, which measures within-grain chalk contrast only.
     mean_scale = float(np.sqrt(scale_x * scale_y))
-    crop_rgb, eroded_mask, _ = _grain_crop(contour, image, mean_scale)
+    if _crop is not None:
+        crop_rgb, eroded_mask = _crop[0], _crop[1]
+    else:
+        crop_rgb, eroded_mask, _, _ = _grain_crop(contour, image, mean_scale)
     if chalk_reference is None:
-        own_median = np.median(
-            crop_rgb[eroded_mask > 0].astype(np.float64), axis=0
-        )
+        own_median = np.median(crop_rgb[eroded_mask > 0], axis=0)
         chalk_reference = _colour_reference(own_median)
         chalk_basis = chalk_basis or "within_grain"
         if chalk_reference["degenerate"]:
@@ -753,7 +761,16 @@ def _measure_grain_details(
         "chalk_basis": chalk_basis,
         "chalk_reference_degenerate": bool(chalk_reference["degenerate"]),
     }
-    return measurement, float(grain_hsv[:, 1].mean())
+    # Mean HSV saturation by formula (S = 255*(max-min)/max), avoiding
+    # a per-grain colour conversion for one summary number.
+    channel_max = grain_bgr.max(axis=1).astype(np.float64)
+    channel_min = grain_bgr.min(axis=1).astype(np.float64)
+    saturation = np.where(
+        channel_max > 0,
+        255.0 * (channel_max - channel_min) / np.maximum(channel_max, 1.0),
+        0.0,
+    )
+    return measurement, float(saturation.mean())
 
 
 def _measure_batch_details(
@@ -779,14 +796,17 @@ def _measure_batch_details(
 
     medians: list[np.ndarray] = []
     usable: list[np.ndarray] = []
+    crops: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
     for contour in contours:
         try:
-            crop_rgb, eroded_mask, _ = _grain_crop(contour, image, mean_scale)
+            crop_rgb, eroded_mask, _, filled_mask = _grain_crop(
+                contour, image, mean_scale)
             pixels = crop_rgb[eroded_mask > 0]
             if pixels.size == 0:
                 continue
-            medians.append(np.median(pixels.astype(np.float64), axis=0))
+            medians.append(np.median(pixels, axis=0))
             usable.append(contour)
+            crops.append((crop_rgb, eroded_mask, filled_mask))
         except (ValueError, cv2.error) as exc:
             LOGGER.warning("Skipping degenerate contour during analysis: %s", exc)
 
@@ -799,7 +819,7 @@ def _measure_batch_details(
             basis = "batch_relative"
 
     details = []
-    for contour in usable:
+    for contour, crop in zip(usable, crops):
         try:
             measurement, saturation = _measure_grain_details(
                 contour,
@@ -808,6 +828,7 @@ def _measure_batch_details(
                 is_blue_tray=is_blue_tray,
                 chalk_reference=reference,
                 chalk_basis=basis,
+                _crop=crop,
             )
             details.append((measurement, saturation, contour))
         except ValueError as exc:
@@ -943,12 +964,12 @@ def _fill_holes(mask: np.ndarray, max_hole_area_px: int) -> np.ndarray:
             )
         ).tolist()
     )
-    hole_labels = [
-        i for i in range(1, count)
-        if i not in border_labels
-        and int(np.count_nonzero(labels == i)) <= max_hole_area_px
-    ]
-    holes = np.isin(labels, hole_labels)
+    areas = np.bincount(labels.ravel(), minlength=count)
+    lut = np.zeros(count, dtype=bool)
+    for i in range(1, count):
+        if i not in border_labels and areas[i] <= max_hole_area_px:
+            lut[i] = True
+    holes = lut[labels]
     if not holes.any():
         return mask
     filled = mask.copy()
@@ -976,8 +997,15 @@ def _region_contour(region_mask: np.ndarray, offset: tuple[int, int] = (0, 0)):
     return max(found, key=cv2.contourArea)
 
 
-def _region_metrics(region_mask: np.ndarray, scale_x: float, scale_y: float) -> dict:
-    """Area / length / width / solidity of one region mask, in mm."""
+def _region_metrics(
+    region_mask: np.ndarray, scale_x: float, scale_y: float,
+    need_solidity: bool = False,
+) -> dict:
+    """Area / length / width (and solidity on request) of a region, mm.
+
+    Solidity needs a convex hull; most callers only test
+    area/length/width plausibility, so it is opt-in (0.0 otherwise).
+    """
     area_px = int(cv2.countNonZero(region_mask))
     contour = _region_contour(region_mask)
     if contour is None or len(contour) < 3:
@@ -987,8 +1015,13 @@ def _region_metrics(region_mask: np.ndarray, scale_x: float, scale_y: float) -> 
         [scale_x, scale_y], dtype=np.float32
     )
     (_, _), (side_a, side_b), _ = cv2.minAreaRect(contour_mm)
-    hull_area = float(cv2.contourArea(cv2.convexHull(contour)))
-    solidity = float(cv2.contourArea(contour) / hull_area) if hull_area > 0 else 0.0
+    solidity = 0.0
+    if need_solidity:
+        hull_area = float(cv2.contourArea(cv2.convexHull(contour)))
+        solidity = (
+            float(cv2.contourArea(contour) / hull_area)
+            if hull_area > 0 else 0.0
+        )
     return {
         "area_mm2": area_px * scale_x * scale_y,
         "length_mm": float(max(side_a, side_b)),
@@ -1015,11 +1048,53 @@ def _assign_to_seeds(
     Full assignment is what removes the old watershed erosion: boundary
     pixels belong to a region instead of being discarded.
     """
+    if scale_x == scale_y:
+        # OpenCV labelled distance transform: each pixel gets the label
+        # of its nearest seed pixel (DIST_LABEL_PIXEL numbers the zero
+        # pixels row-major).  Far faster than scipy EDT on dense photos.
+        seed_ys, seed_xs = np.nonzero(seed_labels)
+        if len(seed_ys) == 0:
+            return np.zeros_like(seed_labels)
+        _, pixel_labels = cv2.distanceTransformWithLabels(
+            (seed_labels == 0).astype(np.uint8),
+            cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL,
+        )
+        # DIST_LABEL_PIXEL numbers zero pixels row-major, which is
+        # exactly np.nonzero order: one LUT lookup per pixel.
+        lut = np.zeros(len(seed_ys) + 1, dtype=np.int32)
+        lut[1:] = seed_labels[seed_ys, seed_xs]
+        nearest = lut[pixel_labels]
+        return np.where(foreground > 0, nearest, 0).astype(np.int32)
     _, indices = scipy.ndimage.distance_transform_edt(
         seed_labels == 0, sampling=(scale_y, scale_x), return_indices=True
     )
     nearest = seed_labels[indices[0], indices[1]]
     return np.where(foreground > 0, nearest, 0).astype(np.int32)
+
+
+def _local_maxima(distance_mm: np.ndarray, spacing_px: int,
+                  min_peak_mm: float, foreground: np.ndarray) -> np.ndarray:
+    """Pixels that are local maxima of the distance transform."""
+    if spacing_px > 1:
+        kernel = cv2.getStructuringElement(
+            cv2.MORPH_ELLIPSE, (spacing_px, spacing_px))
+        is_max = distance_mm >= cv2.dilate(distance_mm, kernel) - 1e-6
+    else:
+        is_max = np.ones(distance_mm.shape, dtype=bool)
+    return (
+        is_max
+        & (distance_mm >= min_peak_mm)
+        & (foreground > 0)
+    ).astype(np.uint8)
+
+
+def _bbox_crop(mask: np.ndarray):
+    """(cropped_mask, (y0, y1, x0, x1)) tight around foreground."""
+    x, y, w, h = cv2.boundingRect(mask)
+    if w == 0 or h == 0:
+        return mask, (0, mask.shape[0], 0, mask.shape[1])
+    return mask[y:y + h, x:x + w], (y, y + h, x, x + w)
+
 
 
 def _basin_regions(
@@ -1041,16 +1116,8 @@ def _basin_regions(
         distance_mm = cv2.GaussianBlur(distance_mm, (0, 0), sigma_px)
 
     spacing = _kernel_size(SPLIT_SEED_SPACING_MM, mean_scale)
-    if spacing > 1:
-        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (spacing, spacing))
-        dilated = cv2.dilate(distance_mm, kernel)
-    else:
-        dilated = distance_mm
-    maxima = (
-        (distance_mm >= dilated - 1e-6)
-        & (distance_mm >= SPLIT_MIN_PEAK_RADIUS_MM)
-        & (comp_mask > 0)
-    ).astype(np.uint8)
+    maxima = _local_maxima(
+        distance_mm, spacing, SPLIT_MIN_PEAK_RADIUS_MM, comp_mask)
     seed_count, seed_labels = cv2.connectedComponents(maxima, connectivity=8)
     seed_count -= 1
     if seed_count <= 1:
@@ -1058,8 +1125,14 @@ def _basin_regions(
         # one region.  Nothing vanishes.
         return (comp_mask[2:-2, 2:-2] > 0).astype(np.int32)
 
+    # Per-seed peak distance, over seed pixels only (a tiny subset):
+    # np.maximum.at over the whole crop was profiled at tens of
+    # seconds on dense photos, and scipy's labelled maximum is worse.
     peaks = np.zeros(seed_count + 1, dtype=np.float64)
-    np.maximum.at(peaks, seed_labels.ravel(), distance_mm.ravel())
+    seed_ys, seed_xs = np.nonzero(seed_labels)
+    np.maximum.at(
+        peaks, seed_labels[seed_ys, seed_xs], distance_mm[seed_ys, seed_xs]
+    )
 
     labels = _assign_to_seeds(seed_labels, comp_mask, scale_x, scale_y)
 
@@ -1090,11 +1163,10 @@ def _basin_regions(
         return i
 
     comp_peak = {i: float(peaks[i]) for i in range(1, seed_count + 1)}
+    edge_i, edge_j = np.nonzero(np.triu(saddle, k=1) > 0)
     edges = [
-        (float(saddle[i, j]), i, j)
-        for i in range(1, seed_count + 1)
-        for j in range(i + 1, seed_count + 1)
-        if saddle[i, j] > 0
+        (float(saddle[i, j]), int(i), int(j))
+        for i, j in zip(edge_i.tolist(), edge_j.tolist())
     ]
     for height, i, j in sorted(edges, reverse=True):
         ri, rj = find(i), find(j)
@@ -1120,16 +1192,36 @@ def _coords_mm(mask: np.ndarray, scale_x: float, scale_y: float) -> np.ndarray:
 
 
 def _pca_axes(points: np.ndarray):
-    centroid = points.mean(axis=0)
-    centered = points - centroid
-    cov = centered.T @ centered / max(len(points), 1)
-    values, vectors = np.linalg.eigh(cov)
-    order = np.argsort(values)[::-1]
-    return centroid, values[order], vectors[:, order]
+    """Centroid, eigenvalues (descending) and axis vectors of points.
+
+    Analytic 2x2 eigendecomposition: np.linalg.eigh overhead dominates
+    at the thousands of small calls the splitter makes.
+    """
+    n = max(len(points), 1)
+    centroid = points.sum(axis=0) / n
+    cov = points.T @ points / n - np.outer(centroid, centroid)
+    a, b, c = float(cov[0, 0]), float(cov[0, 1]), float(cov[1, 1])
+    half_trace = 0.5 * (a + c)
+    disc = float(np.hypot(0.5 * (a - c), b))
+    lam1, lam2 = half_trace + disc, half_trace - disc
+    if abs(b) > 1e-12:
+        v1 = np.array([lam1 - c, b])
+        alt = np.array([b, lam1 - a])
+        if alt @ alt > v1 @ v1:
+            v1 = alt
+    elif a >= c:
+        v1 = np.array([1.0, 0.0])
+    else:
+        v1 = np.array([0.0, 1.0])
+    norm = float(np.hypot(v1[0], v1[1])) or 1.0
+    v1 = v1 / norm
+    vectors = np.column_stack([v1, [-v1[1], v1[0]]])
+    return centroid, np.array([lam1, lam2]), vectors
 
 
 def _projection_candidate(
-    mask: np.ndarray, scale_x: float, scale_y: float, axis: int
+    mask: np.ndarray, scale_x: float, scale_y: float, axis: int,
+    points: np.ndarray | None = None, pca=None,
 ) -> np.ndarray | None:
     """Split along a PCA axis at a genuine projection valley, else None.
 
@@ -1137,17 +1229,19 @@ def _projection_candidate(
     major axis.  A single ellipse's projection is unimodal, so the
     valley-depth gate rejects it.
     """
-    points = _coords_mm(mask, scale_x, scale_y)
+    if points is None:
+        points = _coords_mm(mask, scale_x, scale_y)
     if len(points) < 20:
         return None
-    centroid, _, axes = _pca_axes(points)
+    centroid, _, axes = pca if pca is not None else _pca_axes(points)
     proj = (points - centroid) @ axes[:, axis]
     bin_mm = max(0.10, float(np.sqrt(scale_x * scale_y)))
     lo, hi = float(proj.min()), float(proj.max())
     bins = max(8, int(np.ceil((hi - lo) / bin_mm)) + 1)
-    counts, edges = np.histogram(proj, bins=bins, range=(lo, lo + bins * bin_mm))
+    bin_idx = np.clip(((proj - lo) / bin_mm).astype(np.int64), 0, bins - 1)
+    counts = np.bincount(bin_idx, minlength=bins)
     smooth = np.convolve(counts.astype(np.float64), [1, 3, 4, 3, 1], mode="same")
-    centers = (edges[:-1] + edges[1:]) / 2
+    centers = lo + (np.arange(bins) + 0.5) * bin_mm
     peak1 = int(np.argmax(smooth))
     far = np.abs(centers - centers[peak1]) >= MODEL_SPLIT_MIN_PEAK_SEPARATION_MM
     if not far.any():
@@ -1166,74 +1260,94 @@ def _projection_candidate(
 
 
 def _two_line_candidate(
-    mask: np.ndarray, scale_x: float, scale_y: float
+    mask: np.ndarray, scale_x: float, scale_y: float,
+    points: np.ndarray | None = None, pca=None,
 ) -> np.ndarray | None:
     """Split a crossing pair by two-line clustering, else None.
 
     Accepted only when two lines explain the pixels far better than one
     line and both clusters are elongated and balanced.
     """
-    points = _coords_mm(mask, scale_x, scale_y)
+    if points is None:
+        points = _coords_mm(mask, scale_x, scale_y)
     if len(points) < 40:
         return None
-    centroid, values, _ = _pca_axes(points)
+    centroid, values, _ = pca if pca is not None else _pca_axes(points)
     centered = points - centroid
-    stride = max(1, len(points) // 1500)
+    # Angle search on a bounded systematic subsample: the 6-degree
+    # grid does not need more than ~500 points to pick a direction;
+    # refinement and the acceptance gates use far more/all points.
+    stride = max(1, len(points) // 500)
     sample = centered[::stride]
     one_line_rms = float(np.sqrt(max(values[1], 0.0)))
 
+    # Vectorised angle search: perpendicular distances for every
+    # candidate normal at once, then all 30x30 angle-pair scores and
+    # assignment fractions by broadcasting over the sample (float32;
+    # the 6-degree grid makes float64 precision irrelevant here).
+    # Same grid/gates as the original nested loop, ~3x faster.
+    thetas = np.deg2rad(np.arange(0, 180, 6, dtype=np.float64))
+    normals = np.column_stack([-np.sin(thetas), np.cos(thetas)])
+    dist_all = np.abs(sample @ normals.T).astype(np.float32)  # (n, 30)
+    dist2 = dist_all * dist_all
+    pair_scores = np.minimum(
+        dist2[:, :, None], dist2[:, None, :]).mean(axis=0)    # (30, 30)
+    pair_fracs = (
+        dist_all[:, :, None] <= dist_all[:, None, :]).mean(axis=0)
+    angle_idx = np.arange(len(thetas))
     best = None
-    for theta_deg in range(0, 180, 6):
-        theta = np.deg2rad(theta_deg)
-        n1 = np.array([-np.sin(theta), np.cos(theta)])
-        d1 = np.abs(sample @ n1)
-        for delta_deg in range(24, 157, 6):
-            phi = theta + np.deg2rad(delta_deg)
-            n2 = np.array([-np.sin(phi), np.cos(phi)])
-            d2 = np.abs(sample @ n2)
-            assign = d1 <= d2
-            frac = float(assign.mean())
-            if frac < 0.25 or frac > 0.75:
-                continue
-            score = float(np.mean(np.minimum(d1, d2) ** 2))
-            if best is None or score < best[0]:
-                best = (score, theta, phi)
+    for delta_deg in range(24, 157, 6):
+        partner = (angle_idx + delta_deg // 6) % len(thetas)
+        fracs = pair_fracs[angle_idx, partner]
+        scores = pair_scores[angle_idx, partner]
+        valid = (fracs >= 0.25) & (fracs <= 0.75)
+        if not valid.any():
+            continue
+        i = int(np.argmin(np.where(valid, scores, np.inf)))
+        if best is None or scores[i] < best[0]:
+            best = (float(scores[i]), float(thetas[i]),
+                    float(thetas[i] + np.deg2rad(delta_deg)))
     if best is None:
         return None
     _, theta, phi = best
     directions = [np.array([np.cos(theta), np.sin(theta)]),
                   np.array([np.cos(phi), np.sin(phi)])]
     centers = [centroid.copy(), centroid.copy()]
-    assign = np.zeros(len(points), dtype=np.int32)
+    # Refine line parameters on a bounded subsample; assign all points
+    # once at the end.  Same gates, far less work on dense photos.
+    stride_r = max(1, len(points) // 800)
+    refine_points = points[::stride_r]
+    assign_r = np.zeros(len(refine_points), dtype=np.int32)
     for _ in range(6):
         dists = []
         for center, direction in zip(centers, directions):
-            rel = points - center
-            along = rel @ direction
-            perp = rel - np.outer(along, direction)
-            dists.append(np.linalg.norm(perp, axis=1))
+            rel = refine_points - center
+            # |cross(rel, unit direction)| = perpendicular distance.
+            dists.append(np.abs(
+                rel[:, 0] * direction[1] - rel[:, 1] * direction[0]))
         new_assign = (dists[1] < dists[0]).astype(np.int32)
-        if np.array_equal(new_assign, assign) and _ > 0:
-            assign = new_assign
+        if np.array_equal(new_assign, assign_r) and _ > 0:
+            assign_r = new_assign
             break
-        assign = new_assign
+        assign_r = new_assign
         for k in (0, 1):
-            cluster = points[assign == k]
+            cluster = refine_points[assign_r == k]
             if len(cluster) < 20:
                 return None
             centers[k], _, axes = _pca_axes(cluster)
             directions[k] = axes[:, 0]
+    dists = []
+    for center, direction in zip(centers, directions):
+        rel = points - center
+        dists.append(np.abs(
+            rel[:, 0] * direction[1] - rel[:, 1] * direction[0]))
+    assign = (dists[1] < dists[0]).astype(np.int32)
     frac = float((assign == 0).mean())
     if frac < 0.28 or frac > 0.72:
         return None
     cos_angle = abs(float(directions[0] @ directions[1]))
     if cos_angle > np.cos(np.deg2rad(25)):
         return None
-    dists = []
-    for center, direction in zip(centers, directions):
-        rel = points - center
-        along = rel @ direction
-        dists.append(np.linalg.norm(rel - np.outer(along, direction), axis=1))
     chosen = np.where(assign == 0, dists[0], dists[1])
     two_line_rms = float(np.sqrt(np.mean(chosen ** 2)))
     if two_line_rms > 0.50 or two_line_rms > 0.65 * one_line_rms:
@@ -1248,12 +1362,15 @@ def _candidate_score(
     labels: np.ndarray, scale_x: float, scale_y: float, min_area_mm2: float
 ) -> float | None:
     """Penalty score for a two-region split, or None if implausible."""
-    total = int(cv2.countNonZero((labels > 0).astype(np.uint8)))
+    counts = np.bincount(labels.ravel(), minlength=3)
+    total = int(counts[1] + counts[2])
+    slices = scipy.ndimage.find_objects(labels)
     score = 0.0
     areas = []
     for label in (1, 2):
-        region = (labels == label).astype(np.uint8) * 255
-        metrics = _region_metrics(region, scale_x, scale_y)
+        sl = slices[label - 1]
+        region = np.where(labels[sl] == label, 255, 0).astype(np.uint8)
+        metrics = _region_metrics(region, scale_x, scale_y, need_solidity=True)
         areas.append(metrics["area_px"])
         if metrics["area_mm2"] < min_area_mm2:
             return None
@@ -1278,23 +1395,60 @@ def _candidate_score(
 
 
 def _try_model_split(
-    mask: np.ndarray, scale_x: float, scale_y: float, min_area_mm2: float
+    mask: np.ndarray, scale_x: float, scale_y: float, min_area_mm2: float,
+    metrics: dict | None = None,
 ) -> np.ndarray | None:
     """Gated two-grain split for a region implausible as a single grain."""
-    if not _is_implausible_single(_region_metrics(mask, scale_x, scale_y)):
+    if metrics is None:
+        metrics = _region_metrics(mask, scale_x, scale_y)
+    if not _is_implausible_single(metrics):
         return None
     candidates = []
-    for axis in (1, 0):  # minor axis (parallel), then major (end-to-end)
-        labels = _projection_candidate(mask, scale_x, scale_y, axis)
+    points = _coords_mm(mask, scale_x, scale_y)
+    pca = _pca_axes(points) if len(points) >= 20 else None
+    # Projection axes are gated by the implausibility they can fix:
+    # a parallel pair is too wide, an end-to-end pair too long.  A
+    # region implausible only by area (fat/round) tries both.
+    axes_to_try = []
+    if metrics["width_mm"] > MAX_PLAUSIBLE_GRAIN_WIDTH_MM:
+        axes_to_try.append(1)
+    if metrics["length_mm"] > MAX_PLAUSIBLE_GRAIN_LENGTH_MM:
+        axes_to_try.append(0)
+    if not axes_to_try:
+        axes_to_try = [1, 0]
+    for axis in axes_to_try:
+        labels = _projection_candidate(
+            mask, scale_x, scale_y, axis, points, pca)
         if labels is not None:
             score = _candidate_score(labels, scale_x, scale_y, min_area_mm2)
             if score is not None:
                 candidates.append((score, labels))
-    labels = _two_line_candidate(mask, scale_x, scale_y)
-    if labels is not None:
-        score = _candidate_score(labels, scale_x, scale_y, min_area_mm2)
-        if score is not None:
-            candidates.append((score, labels))
+    # Two-line search is the expensive candidate; skip it when a
+    # projection split already scores as a clean two-grain split, and
+    # when the region cannot be a crossing pair: two grains have at
+    # most ~2.6x the maximum plausible single-grain area between
+    # them, and a crossing pair accepted by the two-line gates
+    # (directions >=25 degrees apart) has a bounded PCA eigenvalue
+    # ratio (<=~20 for equal grains at the 25-degree limit, less at
+    # wider angles).  On the dense 1509 photo this gate kept every
+    # one of the 48 successful two-line splits while skipping about
+    # half of the calls; a shallow-angle (<~28 degree) equal crossing
+    # pair is the known trade-off and falls back to basin splitting.
+    eig_ratio = (
+        float(pca[1][0] / max(pca[1][1], 1e-9)) if pca is not None else 0.0
+    )
+    could_cross = (
+        metrics["area_mm2"] <= 2.3 * MAX_PLAUSIBLE_GRAIN_AREA_MM2
+        and eig_ratio <= 16.0
+    )
+    if could_cross and (
+        not candidates or min(c[0] for c in candidates) > 0.80
+    ):
+        labels = _two_line_candidate(mask, scale_x, scale_y, points, pca)
+        if labels is not None:
+            score = _candidate_score(labels, scale_x, scale_y, min_area_mm2)
+            if score is not None:
+                candidates.append((score, labels))
     if not candidates:
         return None
     candidates.sort(key=lambda item: item[0])
@@ -1303,10 +1457,14 @@ def _try_model_split(
     # A still-implausible child will be split recursively, so it is
     # allowed a higher penalty (e.g. three parallel grains split 1 + 2).
     best_labels = candidates[0][1]
+    best_slices = scipy.ndimage.find_objects(best_labels)
     child_implausible = any(
         _is_implausible_single(
             _region_metrics(
-                (best_labels == label).astype(np.uint8) * 255, scale_x, scale_y
+                np.where(
+                    best_labels[best_slices[label - 1]] == label, 255, 0
+                ).astype(np.uint8),
+                scale_x, scale_y,
             )
         )
         for label in (1, 2)
@@ -1317,7 +1475,8 @@ def _try_model_split(
 
 
 def _cluster_regions(
-    mask: np.ndarray, scale_x: float, scale_y: float
+    mask: np.ndarray, scale_x: float, scale_y: float,
+    seed_spacing_mm: float = CLUSTER_SEED_SPACING_MM,
 ) -> np.ndarray:
     """Seed-grouped assignment for large dense touching clusters.
 
@@ -1331,26 +1490,30 @@ def _cluster_regions(
     sigma_px = 0.04 / mean_scale
     if sigma_px >= 0.3:
         distance_mm = cv2.GaussianBlur(distance_mm, (0, 0), sigma_px)
-    spacing = _kernel_size(CLUSTER_SEED_SPACING_MM, mean_scale)
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (spacing, spacing))
-    maxima = (
-        (distance_mm >= cv2.dilate(distance_mm, kernel) - 1e-6)
-        & (distance_mm >= CLUSTER_MIN_PEAK_RADIUS_MM)
-        & (padded > 0)
-    ).astype(np.uint8)
-    grouped = cv2.dilate(maxima, kernel)
+    spacing = _kernel_size(seed_spacing_mm, mean_scale)
+    maxima = _local_maxima(
+        distance_mm, spacing, CLUSTER_MIN_PEAK_RADIUS_MM, padded)
+    # Group maxima within the seed spacing: distance-to-maxima
+    # threshold is equivalent to dilating by a spacing-sized kernel
+    # but far faster when the spacing is large (long-grain batches).
+    dist_to_maxima = cv2.distanceTransform(
+        (maxima == 0).astype(np.uint8), cv2.DIST_L2, 5
+    )
+    grouped = (dist_to_maxima <= spacing / 2.0).astype(np.uint8)
     group_count, group_labels = cv2.connectedComponents(grouped, connectivity=8)
     if group_count <= 2:
         return (mask > 0).astype(np.int32)
     seeds = np.zeros_like(group_labels)
     ys, xs = np.nonzero(maxima)
-    best: dict[int, tuple[float, int, int]] = {}
-    for yy, xx in zip(ys.tolist(), xs.tolist()):
-        group = int(group_labels[yy, xx])
-        if group and (group not in best or distance_mm[yy, xx] > best[group][0]):
-            best[group] = (float(distance_mm[yy, xx]), yy, xx)
-    for group, (_, yy, xx) in best.items():
-        seeds[yy, xx] = group
+    groups = group_labels[ys, xs]
+    keep = groups > 0
+    ys, xs, groups = ys[keep], xs[keep], groups[keep]
+    # Highest-distance maxima pixel per group, vectorised: sort by
+    # distance descending and take the first occurrence of each group.
+    order = np.argsort(-distance_mm[ys, xs], kind="stable")
+    _, first = np.unique(groups[order], return_index=True)
+    chosen = order[first]
+    seeds[ys[chosen], xs[chosen]] = groups[chosen]
     seeds = _compact_labels(seeds)
     labels = _assign_to_seeds(seeds, padded, scale_x, scale_y)
     return labels[2:-2, 2:-2]
@@ -1378,6 +1541,8 @@ def _strip_split(
 def _split_mask_recursive(
     mask: np.ndarray, scale_x: float, scale_y: float,
     min_area_mm2: float, depth: int = 0,
+    cluster_seed_spacing_mm: float = CLUSTER_SEED_SPACING_MM,
+    metrics: dict | None = None,
 ) -> np.ndarray:
     """Split one component mask into grain regions.
 
@@ -1388,38 +1553,62 @@ def _split_mask_recursive(
     grain separated by the model are not re-split; an implausible
     region where the model fails uses the standard 0.65 ratio.
     """
-    metrics = _region_metrics(mask, scale_x, scale_y)
+    # Work on the tight bounding box: sub-regions of a large component
+    # otherwise drag the full component crop through every EDT,
+    # dilation and contour call in the recursion.  All operations
+    # below are translation-invariant (basin/cluster pad their input,
+    # so distances at the crop edge see the same background), hence
+    # results are identical; labels are pasted back at the end.
+    cropped, (cy0, cy1, cx0, cx1) = _bbox_crop(mask)
+    if cropped.shape != mask.shape:
+        sub = _split_mask_recursive(
+            cropped, scale_x, scale_y, min_area_mm2, depth,
+            cluster_seed_spacing_mm, metrics,
+        )
+        out = np.zeros(mask.shape, dtype=np.int32)
+        out[cy0:cy1, cx0:cx1] = sub
+        return out
+    if metrics is None:
+        metrics = _region_metrics(mask, scale_x, scale_y)
     implausible = _is_implausible_single(metrics)
     if metrics["area_mm2"] > CLUSTER_MIN_AREA_MM2 and depth < 6:
-        labels = _cluster_regions(mask, scale_x, scale_y)
+        labels = _cluster_regions(mask, scale_x, scale_y, cluster_seed_spacing_mm)
         if int(labels.max()) > 1:
             out = np.zeros_like(labels)
             next_label = 1
-            for label in range(1, int(labels.max()) + 1):
-                region = (labels == label).astype(np.uint8) * 255
-                if cv2.countNonZero(region) == 0:
+            for label, sl in enumerate(
+                scipy.ndimage.find_objects(labels), 1
+            ):
+                if sl is None:
                     continue
-                if _is_implausible_single(_region_metrics(region, scale_x, scale_y)):
+                region = np.where(
+                    labels[sl] == label, 255, 0).astype(np.uint8)
+                region_metrics = _region_metrics(region, scale_x, scale_y)
+                if _is_implausible_single(region_metrics):
                     sub_labels = _split_mask_recursive(
-                        region, scale_x, scale_y, min_area_mm2, depth + 1
+                        region, scale_x, scale_y, min_area_mm2, depth + 1,
+                        cluster_seed_spacing_mm, region_metrics,
                     )
                     for sub_label in range(1, int(sub_labels.max()) + 1):
-                        out[sub_labels == sub_label] = next_label
+                        out_sl = out[sl]
+                        out_sl[sub_labels == sub_label] = next_label
                         next_label += 1
                 else:
-                    out[labels == label] = next_label
+                    out_sl = out[sl]
+                    out_sl[labels[sl] == label] = next_label
                     next_label += 1
             return out
     if implausible and depth < 3:
-        model = _try_model_split(mask, scale_x, scale_y, min_area_mm2)
+        model = _try_model_split(mask, scale_x, scale_y, min_area_mm2, metrics)
         if model is not None:
             out = np.zeros(mask.shape, dtype=np.int32)
             next_label = 1
+            model_slices = scipy.ndimage.find_objects(model)
             for sub in (1, 2):
-                child = (model == sub).astype(np.uint8) * 255
-                if not _is_implausible_single(
-                    _region_metrics(child, scale_x, scale_y)
-                ):
+                sl = model_slices[sub - 1]
+                child = np.where(model[sl] == sub, 255, 0).astype(np.uint8)
+                child_metrics = _region_metrics(child, scale_x, scale_y)
+                if not _is_implausible_single(child_metrics):
                     # Plausible model child is terminal: the assignment
                     # boundary pinches it at the crossing/overlap point,
                     # and basin-splitting that pinch would re-split one
@@ -1428,10 +1617,12 @@ def _split_mask_recursive(
                     next_label += 1
                     continue
                 child_labels = _split_mask_recursive(
-                    child, scale_x, scale_y, min_area_mm2, depth + 1
+                    child, scale_x, scale_y, min_area_mm2, depth + 1,
+                    cluster_seed_spacing_mm, child_metrics,
                 )
                 for child_label in range(1, int(child_labels.max()) + 1):
-                    out[child_labels == child_label] = next_label
+                    out_sl = out[sl]
+                    out_sl[child_labels == child_label] = next_label
                     next_label += 1
             return out
     merge_ratio = SPLIT_SADDLE_MERGE_RATIO if implausible else 0.45
@@ -1451,19 +1642,23 @@ def _split_mask_recursive(
         return labels
     out = np.zeros_like(labels)
     next_label = 1
-    for label in range(1, int(labels.max()) + 1):
-        region = (labels == label).astype(np.uint8) * 255
-        if cv2.countNonZero(region) == 0:
+    for label, sl in enumerate(scipy.ndimage.find_objects(labels), 1):
+        if sl is None:
             continue
-        if _is_implausible_single(_region_metrics(region, scale_x, scale_y)):
+        region = np.where(labels[sl] == label, 255, 0).astype(np.uint8)
+        region_metrics = _region_metrics(region, scale_x, scale_y)
+        if _is_implausible_single(region_metrics):
             sub_labels = _split_mask_recursive(
-                region, scale_x, scale_y, min_area_mm2, depth + 1
+                region, scale_x, scale_y, min_area_mm2, depth + 1,
+                cluster_seed_spacing_mm, region_metrics,
             )
             for sub_label in range(1, int(sub_labels.max()) + 1):
-                out[sub_labels == sub_label] = next_label
+                out_sl = out[sl]
+                out_sl[sub_labels == sub_label] = next_label
                 next_label += 1
         else:
-            out[labels == label] = next_label
+            out_sl = out[sl]
+            out_sl[labels[sl] == label] = next_label
             next_label += 1
     return out
 
@@ -1540,27 +1735,22 @@ def _merge_small_regions(
         if not small:
             break
         borders = _all_borders(labels)
+        adjacency: dict[int, dict[int, int]] = {}
+        for (a, b), count in borders.items():
+            adjacency.setdefault(a, {})[b] = count
+            adjacency.setdefault(b, {})[a] = count
+        small_set = set(small)
         # Merge every small region that has a non-small neighbour in one
         # pass; fall back to the smallest region otherwise.
         mapping: dict[int, int] = {}
         for source in small:
-            neighbours = {}
-            for (a, b), count in borders.items():
-                if a == source:
-                    neighbours[b] = count
-                elif b == source:
-                    neighbours[a] = count
-            big = {k: v for k, v in neighbours.items() if k not in small}
+            neighbours = adjacency.get(source, {})
+            big = {k: v for k, v in neighbours.items() if k not in small_set}
             if big:
                 mapping[source] = max(big, key=lambda k: big[k])
         if not mapping:
             source = min(small, key=lambda i: areas[i])
-            neighbours = {}
-            for (a, b), count in borders.items():
-                if a == source:
-                    neighbours[b] = count
-                elif b == source:
-                    neighbours[a] = count
+            neighbours = adjacency.get(source, {})
             if neighbours:
                 target = max(neighbours, key=lambda k: neighbours[k])
             else:
@@ -1581,6 +1771,122 @@ def _merge_small_regions(
         labels = _compact_labels(lut[labels])
         merges += len(mapping)
     return labels, merges
+
+
+
+def _merge_fragments(
+    labels: np.ndarray, scale_x: float, scale_y: float
+) -> tuple[np.ndarray, int]:
+    """Merge adjacent fragments that jointly form one plausible grain.
+
+    Dense-cluster assignment can cut one long grain into two shorter,
+    wider-looking segments (real-photo failure: median L/B 2.7 vs true
+    4.47, count inflated).  A pair merges only when the union is a
+    plausible single grain (area/length/width within the generous
+    MAX_PLAUSIBLE_* limits, L/B at least 3.0) AND the union is more
+    grain-like than either part (higher L/B than the worse part by a
+    margin, longer than both parts).  Parallel pairs fail the width
+    gate, end-to-end pairs fail the length gate, crossing pairs fail
+    the L/B gate, so genuine neighbours are not merged.  Best-scoring
+    pair first; repeats until no pair qualifies.
+    """
+    merges = 0
+    # Metric cache persists across merges: only the merged-into label
+    # changes pixel set, so only its entry is invalidated.  Labels are
+    # not renumbered until the end (sparse labels are fine for
+    # borders/slices), which keeps cache keys stable.
+    metrics: dict[int, dict] = {}
+    union_metrics: dict[tuple[int, int], dict] = {}
+    # Borders/slices are maintained incrementally across merges
+    # instead of rescanning the whole component crop each time.
+    borders = _all_borders(labels)
+    slices = list(scipy.ndimage.find_objects(labels))
+    while borders:
+
+        def region_metrics(label: int) -> dict:
+            if label not in metrics:
+                sl = slices[label - 1]
+                region = np.where(labels[sl] == label, 255, 0).astype(np.uint8)
+                metrics[label] = _region_metrics(
+                    region, scale_x, scale_y, need_solidity=True)
+            return metrics[label]
+
+        best = None  # (score, a, b)
+        for (a, b), border in borders.items():
+            ma, mb = region_metrics(a), region_metrics(b)
+            # Fragments of one grain share a substantial cut border.
+            if border * min(scale_x, scale_y) < 0.35:
+                continue
+            if ma["area_mm2"] + mb["area_mm2"] > MAX_PLAUSIBLE_GRAIN_AREA_MM2 * 1.20:
+                continue
+            lb_a = ma["length_mm"] / max(ma["width_mm"], 1e-6)
+            lb_b = mb["length_mm"] / max(mb["width_mm"], 1e-6)
+            # At least one part must look like a fragment (short/low L/B);
+            # two already-grain-like neighbours stay separate.
+            if min(lb_a, lb_b) >= 3.8 and min(ma["length_mm"], mb["length_mm"]) >= 5.0:
+                continue
+            sl_a, sl_b = slices[a - 1], slices[b - 1]
+            y0 = min(sl_a[0].start, sl_b[0].start); y1 = max(sl_a[0].stop, sl_b[0].stop)
+            x0 = min(sl_a[1].start, sl_b[1].start); x1 = max(sl_a[1].stop, sl_b[1].stop)
+            pair = (a, b) if a < b else (b, a)
+            mu = union_metrics.get(pair)
+            if mu is None:
+                union = np.where(
+                    (labels[y0:y1, x0:x1] == a)
+                    | (labels[y0:y1, x0:x1] == b),
+                    255, 0,
+                ).astype(np.uint8)
+                mu = _region_metrics(
+                    union, scale_x, scale_y, need_solidity=True)
+                union_metrics[pair] = mu
+            if mu["length_mm"] > MAX_PLAUSIBLE_GRAIN_LENGTH_MM + 1.0:
+                continue
+            if mu["width_mm"] > MAX_PLAUSIBLE_GRAIN_WIDTH_MM + 0.15:
+                continue
+            lb_u = mu["length_mm"] / max(mu["width_mm"], 1e-6)
+            if lb_u < 2.9 or lb_u < min(lb_a, lb_b) + 0.60:
+                continue
+            if mu["length_mm"] < max(ma["length_mm"], mb["length_mm"]) * 1.08:
+                continue
+            if mu["solidity"] < 0.60:
+                continue
+            score = lb_u - min(lb_a, lb_b)
+            if best is None or score > best[0]:
+                best = (score, a, b)
+        if best is None:
+            break
+        _, a, b = best
+        labels = labels.copy()
+        labels[labels == b] = a
+        metrics.pop(a, None)
+        metrics.pop(b, None)
+        union_metrics = {
+            pair: mu for pair, mu in union_metrics.items()
+            if a not in pair and b not in pair
+        }
+        sl_a, sl_b = slices[a - 1], slices[b - 1]
+        slices[a - 1] = (
+            slice(min(sl_a[0].start, sl_b[0].start),
+                  max(sl_a[0].stop, sl_b[0].stop)),
+            slice(min(sl_a[1].start, sl_b[1].start),
+                  max(sl_a[1].stop, sl_b[1].stop)),
+        )
+        slices[b - 1] = None
+        new_borders: dict[tuple[int, int], int] = {}
+        for (x, y), count in borders.items():
+            if x == b:
+                x = a
+            if y == b:
+                y = a
+            if x == y:
+                continue
+            pair = (x, y) if x < y else (y, x)
+            new_borders[pair] = new_borders.get(pair, 0) + count
+        borders = new_borders
+        merges += 1
+        if merges > 2000:
+            break
+    return _compact_labels(labels), merges
 
 
 def _split_touching_grains(
@@ -1616,6 +1922,7 @@ def _split_touching_grains(
         labels = _split_mask_recursive(comp, scale_x, scale_y, min_area_mm2)
         labels = _relabel_connected(labels)
         labels, merges = _merge_small_regions(labels, min_area)
+        labels, _ = _merge_fragments(labels, scale_x, scale_y)
         merged_small += merges
         for label in range(1, int(labels.max()) + 1):
             region = (labels == label).astype(np.uint8) * 255
@@ -1736,6 +2043,43 @@ def segment_grains(
     if card_start < width:
         foreground[:, card_start:] = 0
 
+    # Adaptive cluster seed spacing: long-grain varieties (e.g. 1509
+    # basmati, ~8.5 mm) get multiple cluster seeds per grain at the
+    # default 2.1 mm spacing and are cut into segments.  Estimate the
+    # batch's grain length from isolated plausible-single components
+    # and scale the spacing with it; fall back to the default when
+    # there are too few isolated grains to estimate from (dense
+    # synthetic scenes keep the tuned default).
+    cluster_seed_spacing_mm = CLUSTER_SEED_SPACING_MM
+    estimated_grain_length_mm = None
+    if split_touching:
+        _n, _lab, _stats, _ = cv2.connectedComponentsWithStats(
+            (foreground > 0).astype(np.uint8), connectivity=8
+        )
+        single_lengths = []
+        for _comp in range(1, _n):
+            _x, _y, _w, _h, _area = (int(v) for v in _stats[_comp])
+            if _area < min_area_pixels:
+                continue
+            _mask = np.where(
+                _lab[_y:_y + _h, _x:_x + _w] == _comp, 255, 0
+            ).astype(np.uint8)
+            _m = _region_metrics(_mask, scale_x, scale_y, need_solidity=True)
+            if (
+                4.0 <= _m["area_mm2"] <= MAX_PLAUSIBLE_GRAIN_AREA_MM2 * 1.25
+                and 4.0 <= _m["length_mm"] <= 11.0
+                and 1.0 <= _m["width_mm"] <= 2.8
+                and _m["length_mm"] / max(_m["width_mm"], 1e-6) >= 2.5
+                and _m["solidity"] >= 0.75
+            ):
+                single_lengths.append(_m["length_mm"])
+        if len(single_lengths) >= 25:
+            estimated_grain_length_mm = float(np.median(single_lengths))
+            cluster_seed_spacing_mm = float(
+                min(4.0, max(CLUSTER_SEED_SPACING_MM,
+                             0.50 * estimated_grain_length_mm))
+            )
+
     # --- Per-component splitting with full accounting ---
     breakdown: dict[str, int] = {}
     contours: list[np.ndarray] = []
@@ -1757,7 +2101,7 @@ def segment_grains(
         ).astype(np.uint8)
         assigned_pixels += int(cv2.countNonZero(comp))
         if split_touching:
-            labels = _split_mask_recursive(comp, scale_x, scale_y, effective_min_mm2)
+            labels = _split_mask_recursive(comp, scale_x, scale_y, effective_min_mm2, cluster_seed_spacing_mm=cluster_seed_spacing_mm)
             labels = _relabel_connected(labels)
         else:
             labels = (comp > 0).astype(np.int32)
@@ -1790,6 +2134,7 @@ def segment_grains(
                 continue
         if split_touching:
             labels, _ = _merge_small_regions(labels, min_area_pixels)
+            labels, _ = _merge_fragments(labels, scale_x, scale_y)
 
         # Merge-back: an invalid small region joins its best neighbour
         # when the union is still plausible as one grain, instead of
@@ -1880,6 +2225,8 @@ def segment_grains(
             "is_blue_tray": bool(is_blue_tray),
             "tray_mode": tray_mode_norm,
             "tray_mode_source": tray_mode_source,
+            "cluster_seed_spacing_mm": cluster_seed_spacing_mm,
+            "estimated_grain_length_mm": estimated_grain_length_mm,
         }
         return sorted_contours, diag
     return sorted_contours

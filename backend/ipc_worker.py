@@ -29,7 +29,11 @@ from backend.hardware_scanner import (
     ScannerTimeoutError,
     _try_scan_wia,
     acquire_hardware_scan,
+    reset_scanner_preferences,
     resolve_scanner_calibration,
+    scanner_status,
+    set_scanner_preference,
+    validate_scanner_device_id,
 )
 from backend.image_security import (
     CorruptImageError,
@@ -318,7 +322,8 @@ def handle_scan_hardware(data: dict) -> dict:
     if lighting not in {"ring_light", "daylight", "tube_light"}:
         raise ValueError("Unknown lighting profile.")
 
-    image, raw_bytes = acquire_hardware_scan()
+    device_id = validate_scanner_device_id(data.get("device_id"))
+    image, raw_bytes = acquire_hardware_scan(device_id=device_id)
     calib = resolve_scanner_calibration(
         raw_bytes=raw_bytes,
         image=image,
@@ -363,6 +368,19 @@ def _parse_int_param(val: Any, name: str, min_val: int, max_val: int | None = No
         bounds_str = f">= {min_val}" if max_val is None else f"between {min_val} and {max_val}"
         raise ValueError(f"{name} must be an integer {bounds_str}")
     return val
+
+
+
+def handle_scanner_devices(data: dict) -> dict:
+    return scanner_status()
+
+
+def handle_scanner_preference(data: dict) -> dict:
+    return {"preferences": set_scanner_preference(data.get("device_id"), data.get("choice"), data.get("name", ""))}
+
+
+def handle_scanner_preference_reset(data: dict) -> dict:
+    return {"preferences": reset_scanner_preferences()}
 
 
 def handle_list_batches(data: dict) -> list[dict] | dict[str, Any]:
@@ -415,6 +433,9 @@ HANDLERS = {
     "scan": handle_scan,
     "scan_upload": handle_scan_upload,
     "scan_hardware": handle_scan_hardware,
+    "scanner_devices": handle_scanner_devices,
+    "scanner_preference": handle_scanner_preference,
+    "scanner_preference_reset": handle_scanner_preference_reset,
     "list_batches": handle_list_batches,
     "get_batch": handle_get_batch,
     "shutdown": handle_shutdown,

@@ -419,7 +419,7 @@
 		const uploadedPhoto = isUploadedPhoto();
 		const uncalibratedUpload = uploadedPhoto && batch.calibration?.calibration_status !== "CALIBRATED";
 		document.querySelector("#report-subtitle").textContent = uploadedPhoto
-			? `${batch.variety} · uploaded photo · ${uncalibratedUpload ? "uncalibrated · pixels only" : "calibrated dimensions"}`
+			? `${batch.variety} · uploaded photo · ${uncalibratedUpload ? "uncalibrated · estimated mm" : "calibrated dimensions"}`
 			: `${batch.variety} · ${batch.lighting.replaceAll("_", " ")} lighting · simulated chamber`;
 		document.querySelector("#report-sample").textContent = batch.sample_name;
 		document.querySelector("#report-variety").textContent = batch.variety;
@@ -450,14 +450,20 @@
 			uncalBanner.hidden = !isUncal;
 		}
 
-		const meanLengthMm = summary.mean_length_mm == null ? null : Number(summary.mean_length_mm);
-		const meanWidthMm = summary.mean_width_mm == null ? null : Number(summary.mean_width_mm);
+		// Uncalibrated batches show ESTIMATED millimetres at the assumed
+		// 0.12 mm/px scale, prefixed "~".  Old pixels-only batches are
+		// converted the same way for display.
+		const estPrefix = uncalibratedUpload ? "~" : "";
+		const meanLengthMm = summary.mean_length_mm != null ? Number(summary.mean_length_mm)
+			: (summary.mean_length_px != null ? Number(summary.mean_length_px) * 0.12 : null);
+		const meanWidthMm = summary.mean_width_mm != null ? Number(summary.mean_width_mm)
+			: (summary.mean_width_px != null ? Number(summary.mean_width_px) * 0.12 : null);
 		document.querySelector("#mean-length").textContent = meanLengthMm != null && Number.isFinite(meanLengthMm)
-			? meanLengthMm.toFixed(2)
-			: (summary.mean_length_px != null ? `${Number(summary.mean_length_px).toFixed(1)} px` : "—");
+			? `${estPrefix}${meanLengthMm.toFixed(2)}`
+			: "—";
 		document.querySelector("#mean-width").textContent = meanWidthMm != null && Number.isFinite(meanWidthMm)
-			? meanWidthMm.toFixed(2)
-			: (summary.mean_width_px != null ? `${Number(summary.mean_width_px).toFixed(1)} px` : "—");
+			? `${estPrefix}${meanWidthMm.toFixed(2)}`
+			: "—";
 		document.querySelector("#summary-good").textContent = `${summary.percent.good ?? 0}%`;
 		document.querySelector("#mean-confidence").textContent = `${Math.round(Number(summary.mean_confidence || 0) * 100)}%`;
 		const lowConf = Number(summary.low_confidence_count || 0);
@@ -481,11 +487,11 @@
 				document.querySelector("#validation-note").textContent = "calibrated against reference target";
 				document.querySelector("#report-note-text").innerHTML = `<strong>Uploaded photo · calibrated measurements.</strong> Scale: ${calScaleStr} mm/pixel (${escapeHtml(batch.calibration?.calibration_reference_type || "calibrated reference")}). Grain classes come from optical analysis. This is an optical assessment report.`;
 			} else {
-				document.querySelector("#mean-length-note").textContent = "pixels · uncalibrated (no mm)";
-				document.querySelector("#mean-width-note").textContent = "pixels · uncalibrated (no mm)";
-				document.querySelector("#length-chart-footnote").textContent = "Length in pixels · uncalibrated, millimetres unavailable";
+				document.querySelector("#mean-length-note").textContent = "estimated mm · assumed 0.12 mm/px";
+				document.querySelector("#mean-width-note").textContent = "estimated mm · assumed 0.12 mm/px";
+				document.querySelector("#length-chart-footnote").textContent = "Estimated length in millimetres · assumed 0.12 mm/px (uncalibrated)";
 				document.querySelector("#validation-note").textContent = "not available for uploaded photos (no ground truth)";
-				document.querySelector("#report-note-text").innerHTML = "<strong>Uploaded photo · uncalibrated, pixels only.</strong> No physical reference or verified scanner DPI was provided, so grain sizes are reported in pixels and millimetre measurements are unavailable. Add a reference object of known length (or scan at a verified DPI) for calibrated millimetres. This is not a laboratory result.";
+				document.querySelector("#report-note-text").innerHTML = "<strong>Uploaded photo · uncalibrated, estimated millimetres.</strong> No physical reference or verified scanner DPI was provided, so millimetres assume a scale of 0.12 mm/px and may be off if the true scale differs. Add a reference object of known length (or scan at a verified DPI) for accurate millimetres. This is not a laboratory result.";
 			}
 		} else {
 			document.querySelector("#mean-length-note").textContent = "millimetres";
@@ -553,7 +559,7 @@
 		const sort = grainSort;
 		const grains = batch.grains.filter((grain) => filter === "all" || grain.label === filter);
 		grains.sort((left, right) => {
-			// Uncalibrated grains sort by pixel size when mm is unavailable.
+			// Old pixels-only grains sort by pixel size when mm is unavailable.
 			const pxKey = sort === "length_mm" ? "length_px" : sort === "width_mm" ? "width_px" : null;
 			const a = left[sort] ?? (pxKey ? left[pxKey] : null);
 			const b = right[sort] ?? (pxKey ? right[pxKey] : null);
@@ -569,8 +575,11 @@
 			row.className = `grain-row${grain.id === selectedGrainId ? " is-highlighted" : ""}`;
 			row.setAttribute("aria-label", `Grain ${grain.id}, ${grain.label}, confidence ${Math.round(Number(grain.confidence) * 100)} percent. Select to highlight on detection image.`);
 			const confidence = Math.round(Number(grain.confidence || 0) * 100);
-			const lengthCell = grain.length_mm != null ? Number(grain.length_mm).toFixed(2) : (grain.length_px != null ? `${Number(grain.length_px).toFixed(1)} px` : "—");
-			const widthCell = grain.width_mm != null ? Number(grain.width_mm).toFixed(2) : (grain.width_px != null ? `${Number(grain.width_px).toFixed(1)} px` : "—");
+			const est = grain.measurement_basis === "estimated_uncalibrated" || grain.length_mm == null ? "~" : "";
+			const lengthMm = grain.length_mm != null ? Number(grain.length_mm) : (grain.length_px != null ? Number(grain.length_px) * 0.12 : null);
+			const widthMm = grain.width_mm != null ? Number(grain.width_mm) : (grain.width_px != null ? Number(grain.width_px) * 0.12 : null);
+			const lengthCell = lengthMm != null ? `${est}${lengthMm.toFixed(2)}` : "—";
+			const widthCell = widthMm != null ? `${est}${widthMm.toFixed(2)}` : "—";
 			const cells = [String(grain.id), categories.find(({ key }) => key === grain.label)?.label || grain.label, lengthCell, widthCell];
 			cells.forEach((value, index) => {
 				const cell = document.createElement("td");
@@ -666,8 +675,7 @@
 				}
 			},
 		});
-		const usePixels = batch.grains.some((grain) => grain.length_mm == null && grain.length_px != null);
-		const histogram = makeHistogram(batch.grains.map((grain) => Number(usePixels ? grain.length_px : grain.length_mm)).filter(Number.isFinite));
+		const histogram = makeHistogram(batch.grains.map((grain) => Number(grain.length_mm != null ? grain.length_mm : (grain.length_px != null ? grain.length_px * 0.12 : NaN))).filter(Number.isFinite));
 		const lengthChart = new window.Chart(document.querySelector("#length-chart"), {
 			type: "bar",
 			data: {
@@ -939,8 +947,11 @@
 		for (const g of grains) {
 			const label = categories.find(c => c.key === g.label)?.label || g.label;
 			const conf = Math.round(Number(g.confidence || 0) * 100);
-			const len = g.length_mm != null ? `${Number(g.length_mm).toFixed(2)} mm` : (g.length_px != null ? `${Number(g.length_px).toFixed(1)} px` : "—");
-			const wid = g.width_mm != null ? `${Number(g.width_mm).toFixed(2)} mm` : (g.width_px != null ? `${Number(g.width_px).toFixed(1)} px` : "—");
+			const est = isUncalibrated || g.measurement_basis === "estimated_uncalibrated" || g.length_mm == null ? "~" : "";
+			const lenMm = g.length_mm != null ? Number(g.length_mm) : (g.length_px != null ? Number(g.length_px) * 0.12 : null);
+			const widMm = g.width_mm != null ? Number(g.width_mm) : (g.width_px != null ? Number(g.width_px) * 0.12 : null);
+			const len = lenMm != null ? `${est}${lenMm.toFixed(2)} mm` : "—";
+			const wid = widMm != null ? `${est}${widMm.toFixed(2)} mm` : "—";
 			rowsHtml += `<tr>
 				<td>${escapeHtml(g.id)}</td>
 				<td><strong>${escapeHtml(label)}</strong></td>
@@ -988,14 +999,14 @@
     </div>
   </div>
   ${isMockData ? '<div class="banner-mock">&#9888; SIMULATED / MOCK DATA &mdash; NOT A PHYSICAL LABORATORY MEASUREMENT</div>' : ''}
-  ${isUncalibrated ? '<div class="banner-uncal">&#128207; UNCALIBRATED - PIXELS ONLY (millimetre measurements unavailable without a physical reference or verified scanner DPI)</div>' : ''}
+  ${isUncalibrated ? '<div class="banner-uncal">&#128207; UNCALIBRATED - ESTIMATED MILLIMETRES (assumed 0.12 mm/px; calibrate with a reference for accurate mm)</div>' : ''}
   <div class="hero-grid">
     <div class="card"><span>Sample Name</span><strong>${sampleName}</strong><small>${variety}</small></div>
     <div class="card"><span>Assessment ID</span><strong>${safeBatchId}</strong><small>${dateStr}</small></div>
     <div class="card"><span>Total Grains</span><strong>${totalGrains}</strong><small>optically checked</small></div>
     <div class="card"><span>Good Grains</span><strong>${goodPct}</strong><small>of batch sample</small></div>
-    <div class="card"><span>Mean Length</span><strong>${meanLength}${isUncalibrated ? '' : ' mm'}</strong><small>${isUncalibrated ? 'pixels only - uncalibrated' : 'calibrated length'}</small></div>
-    <div class="card"><span>Mean Width</span><strong>${meanWidth}${isUncalibrated ? '' : ' mm'}</strong><small>${isUncalibrated ? 'pixels only - uncalibrated' : 'calibrated width'}</small></div>
+    <div class="card"><span>Mean Length</span><strong>${meanLength} mm</strong><small>${isUncalibrated ? 'estimated mm - assumed 0.12 mm/px' : 'calibrated length'}</small></div>
+    <div class="card"><span>Mean Width</span><strong>${meanWidth} mm</strong><small>${isUncalibrated ? 'estimated mm - assumed 0.12 mm/px' : 'calibrated width'}</small></div>
   </div>
   <h2>Detailed Grain Measurements (${grains.length} grains)</h2>
   <table>
@@ -1043,6 +1054,7 @@
 			let requestOptions;
 			if (scanningHardware) {
 				endpoint = "/api/scan/hardware";
+				if (preferredScannerId) payload.device_id = preferredScannerId;
 				requestOptions = {
 					method: "POST",
 					headers: { "Content-Type": "application/json" },
@@ -1152,6 +1164,7 @@
 		selectedGrainId = null;
 		furthestStep = 1;
 		form.reset();
+		if (preferredScannerId && detectedScanners.some((d) => d.id === preferredScannerId)) scanSource.value = "scanner";
 		updateScanSource();
 		setLightingChoice(document.querySelector("#lighting").value);
 		if (photoPreviewUrl) URL.revokeObjectURL(photoPreviewUrl);
@@ -1163,6 +1176,115 @@
 		destroyCharts();
 		switchReportTab("report");
 		setStep(1);
+	});
+
+
+	// P8: auto-detect WIA flatbed scanner, ask once, remember choice.
+	let preferredScannerId = null;
+	let detectedScanners = [];
+	let scannerPromptedIds = new Set();
+	async function scannerFetch(path, options = {}) {
+		let response = await fetch(path, options);
+		if (response.status === 401 && isDesktopMode() && await recoverDesktopSession()) {
+			response = await fetch(path, options);
+		}
+		return response;
+	}
+	function selectedScanner(selectId) {
+		const select = document.querySelector(selectId);
+		return detectedScanners.find((d) => d.id === select?.value) || detectedScanners[0] || null;
+	}
+	function fillScannerSelects() {
+		for (const id of ["#scanner-choice", "#scanner-settings-choice"]) {
+			const select = document.querySelector(id);
+			if (!select) continue;
+			const previous = select.value;
+			select.innerHTML = "";
+			for (const device of detectedScanners) {
+				const option = document.createElement("option");
+				option.value = device.id;
+				option.textContent = device.name || "Flatbed scanner";
+				select.appendChild(option);
+			}
+			if (detectedScanners.some((d) => d.id === previous)) select.value = previous;
+			else if (preferredScannerId) select.value = preferredScannerId;
+		}
+		const wrap = document.querySelector("#scanner-choice-wrap");
+		if (wrap) wrap.hidden = detectedScanners.length < 2;
+	}
+	async function saveScannerChoice(device, choice) {
+		if (!device) return;
+		const response = await scannerFetch("/api/scanner/preference", {
+			method: "PUT", headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ device_id: device.id, choice, name: device.name || "" }),
+		});
+		if (!response.ok) throw new Error("Could not save scanner choice.");
+		const result = await response.json();
+		preferredScannerId = result.preferences?.preferred_device_id || null;
+		document.querySelector("#scanner-auto-banner").hidden = true;
+		if (choice === "accepted") {
+			scanSource.value = "scanner";
+			updateScanSource();
+			showToast(`Using ${device.name || "flatbed scanner"} for scans`, "success");
+		} else if (scanSource.value === "scanner" && !preferredScannerId) {
+			scanSource.value = "upload";
+			updateScanSource();
+		}
+		await refreshScannerDetection(false);
+	}
+	async function refreshScannerDetection(allowPrompt = true) {
+		try {
+			const response = await scannerFetch("/api/scanner/devices");
+			if (!response.ok) return;
+			const result = await response.json();
+			detectedScanners = Array.isArray(result.devices) ? result.devices : [];
+			preferredScannerId = result.preferences?.preferred_device_id || null;
+			fillScannerSelects();
+			const status = document.querySelector("#scanner-auto-status");
+			const settingsStatus = document.querySelector("#scanner-settings-status");
+			const preferred = detectedScanners.find((d) => d.id === preferredScannerId);
+			if (result.action === "use" && preferred) {
+				if (scanSource.value === "simulated") { scanSource.value = "scanner"; updateScanSource(); }
+				if (status) status.textContent = `Scanner ready: ${preferred.name}`;
+				if (settingsStatus) settingsStatus.textContent = `Preferred scanner connected: ${preferred.name}`;
+				document.querySelector("#scanner-auto-banner").hidden = true;
+				return;
+			}
+			if (!detectedScanners.length) {
+				if (scanSource.value === "scanner") {
+					scanSource.value = "upload"; updateScanSource();
+					showFriendlyError("Scanner disconnected. Switched to photo upload; reconnect it and AgriVisio will reuse your saved choice.");
+				}
+				if (status) status.textContent = result.supported ? "No flatbed scanner detected." : "Flatbed scanning needs Windows with a WIA scanner driver.";
+				if (settingsStatus) settingsStatus.textContent = status?.textContent || "";
+				document.querySelector("#scanner-auto-banner").hidden = true;
+				return;
+			}
+			if (settingsStatus) settingsStatus.textContent = `Detected: ${detectedScanners.map((d) => d.name).join(", ")}`;
+			const promptDevices = Array.isArray(result.prompt_devices) ? result.prompt_devices : [];
+			if (allowPrompt && result.action === "prompt" && promptDevices.length && !promptDevices.every((d) => scannerPromptedIds.has(d.id))) {
+				promptDevices.forEach((d) => scannerPromptedIds.add(d.id));
+				detectedScanners = promptDevices.length === detectedScanners.length ? detectedScanners : detectedScanners;
+				fillScannerSelects();
+				const first = promptDevices[0];
+				document.querySelector("#scanner-choice").value = first.id;
+				document.querySelector("#scanner-auto-text").textContent = detectedScanners.length > 1
+					? "Multiple flatbed scanners were detected. Choose one and AgriVisio will remember it."
+					: `“${first.name}” is connected. Use it directly for rice scans? AgriVisio will remember your choice.`;
+				document.querySelector("#scanner-auto-banner").hidden = false;
+			}
+		} catch (_) { /* scanner detection must never block upload/simulated use */ }
+	}
+	document.querySelector("#scanner-use-btn")?.addEventListener("click", () => saveScannerChoice(selectedScanner("#scanner-choice"), "accepted").catch((e) => showFriendlyError(e.message)));
+	document.querySelector("#scanner-decline-btn")?.addEventListener("click", () => saveScannerChoice(selectedScanner("#scanner-choice"), "declined").catch((e) => showFriendlyError(e.message)));
+	document.querySelector("#scanner-settings-use")?.addEventListener("click", () => saveScannerChoice(selectedScanner("#scanner-settings-choice"), "accepted").catch((e) => showFriendlyError(e.message)));
+	document.querySelector("#scanner-settings-decline")?.addEventListener("click", () => saveScannerChoice(selectedScanner("#scanner-settings-choice"), "declined").catch((e) => showFriendlyError(e.message)));
+	document.querySelector("#scanner-settings-refresh")?.addEventListener("click", () => refreshScannerDetection(true));
+	document.querySelector("#scanner-settings-reset")?.addEventListener("click", async () => {
+		await scannerFetch("/api/scanner/preference", { method: "DELETE" });
+		preferredScannerId = null; scannerPromptedIds.clear();
+		if (scanSource.value === "scanner") { scanSource.value = "upload"; updateScanSource(); }
+		await refreshScannerDetection(true);
 	});
 
 	function initTheme() {
@@ -1547,6 +1669,8 @@
 
 	initAuth();
 	initTheme();
+	refreshScannerDetection(true);
+	setInterval(() => refreshScannerDetection(true), 15000);
 	// Default to simulated mode
 	scanSource.value = "simulated";
 	updateScanSource();

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import io
+import json
 import logging
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -313,6 +315,175 @@ class ScannedImagePath(str):
     readback_dpi: Tuple[float, float] | None = None
 
 
+# --- P8: scanner discovery + remembered preference -------------------------
+DEVICE_ID_RE = re.compile(r"^[A-Za-z0-9{}._\\:\-]{1,256}$")
+
+def validate_scanner_device_id(device_id):
+    """Return a safe WIA device id or raise ValueError (no PS injection)."""
+    if device_id is None:
+        return None
+    value = str(device_id).strip()
+    if not DEVICE_ID_RE.match(value):
+        raise ValueError("Invalid scanner device id.")
+    return value
+
+def scanner_preferences_path() -> Path:
+    override = os.getenv("AGRIVISIO_SCANNER_PREFS", "").strip()
+    if override:
+        return Path(override)
+    return Path(__file__).resolve().parent.parent / "data" / "scanner_preferences.json"
+
+def load_scanner_preferences(path=None) -> dict:
+    target = Path(path) if path else scanner_preferences_path()
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+    except Exception:
+        return {"devices": {}, "preferred_device_id": None}
+    devices = data.get("devices") if isinstance(data, dict) else {}
+    if not isinstance(devices, dict):
+        devices = {}
+    clean = {}
+    for device_id, entry in devices.items():
+        try:
+            clean_id = validate_scanner_device_id(device_id)
+        except ValueError:
+            continue
+        if isinstance(entry, dict) and entry.get("choice") in ("accepted", "declined"):
+            clean[clean_id] = {"choice": entry["choice"], "name": str(entry.get("name") or "")[:160]}
+    preferred = data.get("preferred_device_id") if isinstance(data, dict) else None
+    try:
+        preferred = validate_scanner_device_id(preferred) if preferred else None
+    except ValueError:
+        preferred = None
+    if preferred not in clean or clean.get(preferred, {}).get("choice") != "accepted":
+        preferred = next((k for k,v in clean.items() if v["choice"] == "accepted"), None)
+    return {"devices": clean, "preferred_device_id": preferred}
+
+def save_scanner_preferences(preferences, path=None) -> dict:
+    target = Path(path) if path else scanner_preferences_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_suffix(target.suffix + ".tmp")
+    tmp.write_text(json.dumps(preferences, indent=2, sort_keys=True), encoding="utf-8")
+    tmp.replace(target)
+    return preferences
+
+def set_scanner_preference(device_id, choice, name="", path=None) -> dict:
+    clean_id = validate_scanner_device_id(device_id)
+    if choice not in ("accepted", "declined"):
+        raise ValueError("Scanner choice must be accepted or declined.")
+    prefs = load_scanner_preferences(path)
+    prefs["devices"][clean_id] = {"choice": choice, "name": str(name or "")[:160]}
+    if choice == "accepted":
+        prefs["preferred_device_id"] = clean_id
+    elif prefs.get("preferred_device_id") == clean_id:
+        prefs["preferred_device_id"] = next((k for k,v in prefs["devices"].items() if v["choice"] == "accepted"), None)
+    return save_scanner_preferences(prefs, path)
+
+def reset_scanner_preferences(path=None) -> dict:
+    return save_scanner_preferences({"devices": {}, "preferred_device_id": None}, path)
+
+def resolve_scanner_action(devices, preferences) -> dict:
+    """Decide UI action: use preferred, prompt once, or fallback."""
+    connected = [d for d in devices if d.get("id")]
+    prefs = preferences or {"devices": {}, "preferred_device_id": None}
+    preferred = prefs.get("preferred_device_id")
+    if preferred and any(d["id"] == preferred for d in connected):
+        return {"action": "use", "device_id": preferred, "prompt_devices": []}
+    unknown = [d for d in connected if d["id"] not in prefs.get("devices", {})]
+    if unknown:
+        return {"action": "prompt", "device_id": None, "prompt_devices": unknown}
+    accepted_connected = [d for d in connected if prefs.get("devices", {}).get(d["id"], {}).get("choice") == "accepted"]
+    if accepted_connected:
+        return {"action": "use", "device_id": accepted_connected[0]["id"], "prompt_devices": []}
+    return {"action": "fallback", "device_id": None, "prompt_devices": []}
+
+def parse_scanner_discovery_output(stdout: str) -> list[dict]:
+    devices = []
+    for line in (stdout or "").splitlines():
+        line = line.strip()
+        if not line.startswith("SCANNER_JSON:"):
+            continue
+        try:
+            raw = json.loads(line[len("SCANNER_JSON:"):])
+        except Exception:
+            continue
+        if isinstance(raw, dict):
+            raw = [raw]
+        if not isinstance(raw, list):
+            continue
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            try:
+                device_id = validate_scanner_device_id(item.get("id") or item.get("DeviceID"))
+            except ValueError:
+                continue
+            if int(item.get("type", item.get("Type", 1)) or 1) != 1:
+                continue
+            devices.append({
+                "id": device_id,
+                "name": str(item.get("name") or item.get("Name") or "Flatbed scanner")[:160],
+                "description": str(item.get("description") or item.get("Description") or "")[:240],
+                "manufacturer": str(item.get("manufacturer") or item.get("Manufacturer") or "")[:160],
+                "type": 1,
+                "status": "connected",
+            })
+    # De-duplicate while preserving order.
+    seen=set(); out=[]
+    for d in devices:
+        if d["id"] not in seen:
+            seen.add(d["id"]); out.append(d)
+    return out
+
+def discover_scanners(timeout: float = 15.0) -> dict:
+    """List connected WIA flatbed scanners without acquiring an image."""
+    if not is_hardware_scan_supported():
+        return {"supported": False, "devices": [], "status": "unsupported",
+                "detail": "Direct hardware scanning requires a local Windows environment with an attached WIA-compatible scanner."}
+    ps_script = r"""
+$ErrorActionPreference = 'Stop'
+$deviceManager = New-Object -ComObject WIA.DeviceManager
+$out = @()
+foreach ($dev in $deviceManager.DeviceInfos) {
+    if ($dev.Type -ne 1) { continue }
+    $props = @{}
+    foreach ($prop in $dev.Properties) {
+        try { $props[[string]$prop.Name] = [string]$prop.Value } catch {}
+    }
+    $out += [ordered]@{
+        id = [string]$dev.DeviceID
+        name = [string]$props['Name']
+        description = [string]$props['Description']
+        manufacturer = [string]$props['Manufacturer']
+        type = [int]$dev.Type
+    }
+}
+Write-Output ("SCANNER_JSON:" + (ConvertTo-Json -InputObject @($out) -Compress))
+"""
+    try:
+        result = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", "& { " + ps_script + " }"],
+            capture_output=True, text=True, timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return {"supported": True, "devices": [], "status": "timeout", "detail": "Scanner discovery timed out."}
+    except Exception as exc:
+        return {"supported": True, "devices": [], "status": "error", "detail": f"Scanner discovery failed: {exc}"}
+    if result.returncode != 0:
+        return {"supported": True, "devices": [], "status": "error",
+                "detail": (result.stderr.strip() or result.stdout.strip() or "Scanner discovery failed.")[:300]}
+    devices = parse_scanner_discovery_output(result.stdout)
+    return {"supported": True, "devices": devices,
+            "status": "connected" if devices else "not_found",
+            "detail": "Scanner detected." if devices else "No flatbed scanner detected."}
+
+def scanner_status(timeout: float = 15.0) -> dict:
+    discovery = discover_scanners(timeout=timeout)
+    prefs = load_scanner_preferences()
+    resolution = resolve_scanner_action(discovery["devices"], prefs)
+    return {**discovery, "preferences": prefs, **resolution}
+
+
 def is_hardware_scan_supported() -> bool:
     """Check if the current host environment supports direct WIA hardware scanning."""
     if sys.platform != "win32":
@@ -321,7 +492,7 @@ def is_hardware_scan_supported() -> bool:
     return flag not in ("0", "false", "no", "disabled")
 
 
-def _try_scan_wia(timeout: float = 90.0) -> str:
+def _try_scan_wia(timeout: float = 90.0, device_id: str | None = None) -> str:
     """Attempt to acquire an image from a WIA-compatible scanner (Epson / Flatbed).
 
     Returns path to temporary scanned image carrying scan-associated readback DPI.
@@ -332,6 +503,7 @@ def _try_scan_wia(timeout: float = 90.0) -> str:
             "Direct hardware scanning is only supported on Windows with WIA device support."
         )
 
+    device_id = validate_scanner_device_id(device_id)
     scan_id = uuid.uuid4().hex
     temp_path = os.path.abspath(os.path.join(tempfile.gettempdir(), f"agrivisio_hw_{scan_id}.jpg"))
 
@@ -352,9 +524,11 @@ if ($devices.Count -eq 0) {
     exit 1
 }
 $scanner = $null
+$wantedId = $env:AGRIVISIO_SCANNER_DEVICE_ID
 for ($i = 1; $i -le $devices.Count; $i++) {
     $dev = $devices.Item($i)
-    if ($dev.Type -eq 1) {
+    if ($dev.Type -ne 1) { continue }
+    if ([string]::IsNullOrWhiteSpace($wantedId) -or [string]$dev.DeviceID -eq $wantedId) {
         $scanner = $dev
         break
     }
@@ -390,6 +564,8 @@ if ($null -ne $actualXRes -and $null -ne $actualYRes) {
 """
     env = os.environ.copy()
     env["AGRIVISIO_SCAN_OUTPUT"] = temp_path
+    if device_id:
+        env["AGRIVISIO_SCANNER_DEVICE_ID"] = device_id
     try:
         result = subprocess.run(
             ["powershell", "-NoProfile", "-NonInteractive", "-Command", "& { " + ps_script + " }"],
@@ -446,13 +622,13 @@ if ($null -ne $actualXRes -and $null -ne $actualYRes) {
     return result_path
 
 
-def acquire_hardware_scan(timeout: float = 90.0) -> Tuple[np.ndarray, bytes]:
+def acquire_hardware_scan(timeout: float = 90.0, device_id: str | None = None) -> Tuple[np.ndarray, bytes]:
     """Acquire an image from attached hardware scanner, returning (image_bgr, raw_bytes).
 
     Guarantees cleanup of temporary files created during acquisition. Ensures image
     bytes carry the confirmed scanner DPI metadata and standard JPEG format.
     """
-    scanned_path = _try_scan_wia(timeout=timeout)
+    scanned_path = _try_scan_wia(timeout=timeout, device_id=device_id)
     readback_dpi = getattr(scanned_path, "readback_dpi", _last_wia_readback_dpi)
     try:
         image = cv2.imread(scanned_path)

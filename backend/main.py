@@ -45,6 +45,10 @@ from backend.hardware_scanner import (
     ScannerTimeoutError,
     acquire_hardware_scan,
     is_hardware_scan_supported,
+    reset_scanner_preferences,
+    scanner_status,
+    set_scanner_preference,
+    validate_scanner_device_id,
     resolve_scanner_calibration,
 )
 from backend.simulator import make_scene
@@ -323,6 +327,12 @@ class ScanRequest(BaseModel):
     variety: str = Field(min_length=1, max_length=80)
 
 
+class ScannerPreferenceRequest(BaseModel):
+    device_id: str = Field(min_length=1, max_length=256)
+    choice: str = Field(pattern="^(accepted|declined)$")
+    name: str = Field(default="", max_length=160)
+
+
 class ScanHardwareRequest(BaseModel):
     lighting: str = Field(default="ring_light", pattern="^(ring_light|daylight|tube_light)$")
     sample_name: str = Field(min_length=1, max_length=80)
@@ -331,6 +341,7 @@ class ScanHardwareRequest(BaseModel):
     dpi: int | float | None = Field(default=None, gt=0)
     tray_mode: str | None = Field(default=None, pattern="^(auto|dark|blue)$")
     expected_length_mm: float | None = Field(default=None, ge=2, le=15)
+    device_id: str | None = Field(default=None, max_length=256)
 
 
 def _next_batch_id() -> str:
@@ -1353,6 +1364,36 @@ async def scan_uploaded_photo(
         await image.close()
 
 
+
+def _require_local_scanner_request(req: Request):
+    client_host = req.client.host if req.client else "127.0.0.1"
+    if client_host not in ("127.0.0.1", "::1", "localhost", "testclient"):
+        raise HTTPException(status_code=403, detail="Scanner access is only permitted from local connections.")
+
+
+@app.get("/api/scanner/devices")
+def scanner_devices(req: Request, auth: str = Depends(verify_api_token)):
+    """Auto-detect connected WIA flatbed scanners; never acquires an image."""
+    _require_local_scanner_request(req)
+    return scanner_status()
+
+
+@app.put("/api/scanner/preference")
+def scanner_preference(request_data: ScannerPreferenceRequest, req: Request, auth: str = Depends(verify_api_token)):
+    _require_local_scanner_request(req)
+    try:
+        prefs = set_scanner_preference(request_data.device_id, request_data.choice, request_data.name)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {"preferences": prefs}
+
+
+@app.delete("/api/scanner/preference")
+def scanner_preference_reset(req: Request, auth: str = Depends(verify_api_token)):
+    _require_local_scanner_request(req)
+    return {"preferences": reset_scanner_preferences()}
+
+
 @app.post("/api/scan/hardware")
 def scan_hardware(
     request_data: ScanHardwareRequest,
@@ -1413,7 +1454,8 @@ def scan_hardware(
             )
 
     try:
-        image, raw_bytes = acquire_hardware_scan()
+        device_id = validate_scanner_device_id(request_data.device_id)
+        image, raw_bytes = acquire_hardware_scan(device_id=device_id)
         calib = resolve_scanner_calibration(
             raw_bytes=raw_bytes,
             image=image,
@@ -1434,6 +1476,8 @@ def scan_hardware(
             tray_mode=request_data.tray_mode,
             expected_length_mm=request_data.expected_length_mm,
         )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except ScannerNotFoundError as exc:
         LOGGER.warning("Hardware scanner acquisition failed: %s", exc)
         return JSONResponse(

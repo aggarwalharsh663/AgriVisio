@@ -199,6 +199,19 @@
                 </button>
               </div>
               <small>Choose between direct scanner acquisition, photo file analysis, or simulated chamber.</small>
+              <div id="scanner-auto-banner" hidden style="margin-top:12px;padding:12px;border:1px solid #0f766e;border-radius:8px;background:rgba(20,184,166,.08)">
+                <strong id="scanner-auto-title">Scanner detected</strong>
+                <p id="scanner-auto-text" style="margin:6px 0"></p>
+                <label id="scanner-choice-wrap" hidden>Choose scanner
+                  <select id="scanner-choice"></select>
+                </label>
+                <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">
+                  <button type="button" class="button" id="scanner-use-btn">Use this scanner</button>
+                  <button type="button" class="button button-quiet" id="scanner-decline-btn">Not now</button>
+                </div>
+              </div>
+              <p id="scanner-auto-status" role="status" style="margin-top:8px"></p>
+
             </div>
 
             <!-- UPLOAD PHOTO DROPZONE (Only visible in upload mode) -->
@@ -693,6 +706,18 @@
                 <span class="diag-badge" id="diag-cv-status">PENDING PING</span>
               </div>
             </div>
+
+              <div style="margin-top:16px">
+                <h4>Flatbed scanner preference</h4>
+                <p id="scanner-settings-status">Checking for a connected scanner…</p>
+                <label>Detected scanner <select id="scanner-settings-choice"></select></label>
+                <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">
+                  <button type="button" class="button" id="scanner-settings-use">Use selected scanner</button>
+                  <button type="button" class="button button-quiet" id="scanner-settings-decline">Don't use selected</button>
+                  <button type="button" class="button button-quiet" id="scanner-settings-reset">Reset scanner choice</button>
+                  <button type="button" class="button button-quiet" id="scanner-settings-refresh">Refresh scanners</button>
+                </div>
+              </div>
             <button type="button" class="button button-quiet" id="diag-refresh-btn" style="margin-top: 16px;">
               🔄 Refresh Telemetry Ping
             </button>
