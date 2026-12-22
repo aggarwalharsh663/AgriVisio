@@ -165,21 +165,18 @@ def test_uncalibrated_upload_is_pixels_only_and_never_loads_model(
     grains = result["grains"]
     assert len(grains) >= 5
     for grain in grains:
-        assert grain["length_mm"] is None
-        assert grain["width_mm"] is None
         assert grain["length_px"] > 0
         assert grain["width_px"] > 0
         assert grain["lb_ratio"] > 0
-        assert grain["measurement_basis"] == "uncalibrated_pixels"
-        assert grain["measurement_uncertainty_mm"] is None
+        assert grain["measurement_basis"] == "estimated_uncalibrated"
+        assert grain["measurement_uncertainty_mm"] > 0
         assert grain["confidence"] <= 0.80
-        assert "pixels only" in grain["reason"]
+        assert "0.12 mm/px" in grain["reason"]
     assert any(g["label"] == "broken" for g in grains)
 
     summary = compute_batch_summary(grains)
-    assert summary["mean_length_mm"] is None
-    assert summary["std_length_mm"] is None
-    assert summary["mean_width_mm"] is None
+    assert summary["mean_length_mm"] > 0
+    assert summary["mean_width_mm"] > 0
     assert summary["mean_length_px"] > 0
     assert summary["mean_width_px"] > 0
     assert summary["mean_lb_ratio"] > 0

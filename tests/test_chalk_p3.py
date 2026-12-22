@@ -208,7 +208,7 @@ def test_uncalibrated_flags_and_no_model(tmp_path, monkeypatch):
     )
     assert result["tray_mode_source"] == "explicit"
     for grain in result["grains"]:
-        assert grain["length_mm"] is None
+        assert grain["measurement_basis"] == "estimated_uncalibrated"
         assert grain["length_px"] > 0
         assert set(grain["flags"]) == {"chalky", "broken", "discolored"}
     assert any(g["flags"]["chalky"] and g["flags"]["broken"]

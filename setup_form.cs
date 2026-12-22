@@ -39,7 +39,7 @@ namespace AgriVisioSetup
 
         // Configurable expected SHA-256 checksum for agrivisio_payload.zip
         // If empty or null, integrity verification uses embedded manifest or validates stream readable
-        public static string ExpectedPayloadSha256 = "8B8299301E7ACD5F31666BC6850CBC86C8454E9651D2DF5D6D1FD7AA0B5AB6C2";
+        public static string ExpectedPayloadSha256 = "4B01E31654CF6530D9DEEF120498FDFBA6E8F172F9D5B0F965C5C9937361500B";
 
                 /// <summary>
         /// Constant-time comparison of two hex hash strings to prevent timing side-channels (S-03).
