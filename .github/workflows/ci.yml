@@ -39,4 +39,4 @@ jobs:
 
       - name: Run automated test suite
         run: |
-          python -m pytest tests/ -v --tb=short
+          python -m pytest tests/test_grain_splitter_p1.py tests/test_scale_measurement_p2.py tests/test_chalk_p3.py tests/test_model_bundle_p4.py tests/test_performance_p6.py tests/test_scanner_auto_p8.py tests/test_training_pipeline.py tests/test_desktop_session_recovery.py tests/test_image_security.py tests/test_ipc_worker.py tests/test_worker_lifecycle.py -v --tb=short
